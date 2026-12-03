@@ -454,7 +454,7 @@ test('a slow source account does not skip the other balances in a composer refre
   const context = vm.createContext({
     require: id => {
       if (id === './lib/qoder-credentials') return {
-        ...baseRequire(id), discoverQoderCredentials: async () => ({ credentials }),
+        ...baseRequire(id), discoverQoderCredentials: async () => ({ credentials, failures: [] }),
       }
       if (id === './lib/qoder-client') return {
         ...qoder,
@@ -473,4 +473,23 @@ test('a slow source account does not skip the other balances in a composer refre
   vm.runInContext('serviceStopped = false; qoderAccountRows = fixtureRows', context)
   await context.composerRefreshWork({ source: 'qoder', region: 'cn' })
   assert.deepEqual(context.fixtureRows.map(row => row.usage?.credits.total), [10, 20])
+})
+
+test('a chip matching one model alias and another model id never picks the wrong route', () => {
+  const context = loadComposer([
+    { id: 'wtqpool-cn', models: [{ id: 'local-model', name: 'Atlas' }] },
+    { id: 'wtqpool-global', models: [{ id: 'atlas', name: 'Global model' }] },
+  ])
+  assert.equal(context.composerPoints({ chip: 'Atlas' }).show, false)
+  assert.equal(context.composerPoints({ chip: 'local-model' }).region, 'cn')
+  assert.equal(context.composerPoints({ chip: 'Global model' }).region, 'global')
+})
+
+test('two identical picker labels still resolve by their unique model ids', () => {
+  const context = loadComposer([
+    { id: 'wtqpool-cn', models: [{ id: 'cn-model', name: 'Atlas' }] },
+    { id: 'wtqpool-global', models: [{ id: 'global-model', name: 'Atlas' }] },
+  ])
+  assert.equal(context.composerPoints({ chip: 'Atlas' }).show, false)
+  assert.equal(context.composerPoints({ chip: 'global-model' }).region, 'global')
 })

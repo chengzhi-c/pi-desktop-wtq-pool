@@ -79,7 +79,7 @@ export async function onLoad(pi) {
 const WORDS = {
   zh: {
     planQuota: "套餐", addOnQuota: "资源包", credits: "积分",
-    never: "不过期", monthly: "月度", days: (days) => days + "天",
+    never: "不过期", monthly: "月度",
     title: "账号积分", account: "账号", balance: "积分",
     refresh: "刷新积分", refreshing: "正在刷新…",
     refused: "无法使用此账号。请刷新后重试。",
@@ -88,7 +88,7 @@ const WORDS = {
   },
   en: {
     planQuota: "Plan", addOnQuota: "Add-on", credits: "Credits",
-    never: "never expires", monthly: "monthly", days: (days) => days + " days",
+    never: "never expires", monthly: "monthly",
     title: "Account credits", account: "Account", balance: "Credits",
     refresh: "Refresh credits", refreshing: "Refreshing…",
     refused: "This account cannot be used. Refresh and try again.",
@@ -130,7 +130,7 @@ function packName(pack) {
 
 function packWhen(pack) {
   const W = words();
-  const at = typeof pack.roundExpiresAtMs === "number" ? pack.roundExpiresAtMs : pack.expiresAtMs;
+  const at = pack.expiresAtMs;
   // `at > Date.now()` alone is the whole test: a value that is not a date never
   // arrives here - Qoder's own parser drops anything past the year 2200 as its
   // "no expiry" sentinel and reports `neverExpires` instead, which is handled
@@ -141,7 +141,6 @@ function packWhen(pack) {
   }
   if (pack.neverExpires === true) return W.never;
   if (pack.monthly === true) return W.monthly;
-  if (typeof pack.validDays === "number") return W.days(pack.validDays);
   return "";
 }
 
@@ -194,39 +193,32 @@ function ComposerPoints() {
     let stop = false;
     let timer = 0;
     let request = 0;
-    let startedAt = Date.now();
-    // Re-armed rather than fixed-interval: the readout asks again quickly while
-    // a balance of ours is still unread, and slowly once it has one - or once
-    // the model turns out not to be ours, in which case there is nothing coming
-    // and no reason to keep asking quickly.
-    const schedule = (current) => {
-      const ours = current !== null && current.ours === true;
-      const settled = current !== null && typeof current.total === "number";
-      const warming = ours && Date.now() - startedAt < WARMUP_WINDOW_MS;
+    let startedAt = null;
+    // A cold balance or failed relay read gets one bounded burst of fast polls.
+    const schedule = (retrySoon) => {
+      startedAt = retrySoon ? (startedAt ?? Date.now()) : null;
+      const warming = startedAt !== null && Date.now() - startedAt < WARMUP_WINDOW_MS;
       clearTimeout(timer);
-      timer = setTimeout(pull, settled || !warming ? REFRESH_INTERVAL_MS : WARMUP_INTERVAL_MS);
+      timer = setTimeout(pull, warming ? WARMUP_INTERVAL_MS : REFRESH_INTERVAL_MS);
     };
     const pull = () => {
       const current = ++request;
       host.dispatch("plugin.call", { method: "xd.composerPoints", args: { chip } })
         .then((next) => {
           if (stop || current !== request) return;
-          // The chip is switched off in the panel: `show: false` alone cannot
-          // say that, and the readout renders nothing while it stays off. Keep
-          // the slow poll, though: the panel can switch it back on without a
-          // model change, and stopping here for good left the chip hidden until
-          // the user happened to pick another model.
-          if (next && next.enabled === false) {
-            setData(null);
-            schedule(null);
-            return;
-          }
-          setData(next && next.show === true ? next : null);
-          schedule(next);
+          const show = next?.enabled !== false && next?.show === true;
+          setData(show ? next : null);
+          if (!show) setOpen(false);
+          schedule(next?.enabled !== false && next?.ours === true && typeof next.total !== "number");
         })
-        .catch(() => { if (!stop && current === request) { setData(null); schedule(null); } });
+        .catch(() => {
+          if (stop || current !== request) return;
+          setData(null);
+          setOpen(false);
+          schedule(true);
+        });
     };
-    restartPollRef.current = () => { clearTimeout(timer); startedAt = Date.now(); pull(); };
+    restartPollRef.current = () => { clearTimeout(timer); startedAt = null; pull(); };
     pull();
     return () => { stop = true; clearTimeout(timer); restartPollRef.current = () => {}; };
   }, [chip]);

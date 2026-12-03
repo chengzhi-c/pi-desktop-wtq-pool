@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.chengzhi-c.pi-desktop-wtq-pool",
   "name": "WTQ Pool",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "将本机 WorkBuddy、Trae、Qoder 桌面登录接入 PI-Desktop，并在账号不可用时自动切换。",
   "author": "chengzhi-c (PI-Desktop port of XDTrees/dsh-workbuddy-xdpool)",
   "license": "MIT",
@@ -31,21 +31,21 @@
     "xd.composerRefresh"
   ],
   "engines": {
-    "piDesktop": ">=0.15.0"
+    "piDesktop": ">=0.16.0"
   },
   "i18n": {
     "en": {
       "name": "WTQ Pool",
       "description": "Connects local WorkBuddy, Trae and Qoder desktop sign-ins to PI-Desktop and switches accounts when one becomes unavailable.",
-      "safetyNotes": "Reads local WorkBuddy, Trae and Qoder sign-ins and provider and model names for the composer credit readout. Chat content and the selected vendor's account and device identifiers (account UID, machine ID, device ID) are sent to that vendor. Panel-added WorkBuddy sign-ins are stored in plugin data and can be deleted with their archives. On Windows, uninstall registry entries may be read to locate WorkBuddy. On macOS, Qoder's login Keychain may prompt for access; decryption keys remain in memory. Tokens are sent only to: copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai, api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai, gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh. Local processes can call the 127.0.0.1 gateways and consume account credits."
+      "safetyNotes": "Reads local WorkBuddy, Trae and Qoder sign-ins and provider and model names for the composer credit readout. Chat content and the selected vendor's account and device identifiers (account UID, machine ID, device ID) are sent to that vendor. WorkBuddy desktop sign-ins found during scans and sign-ins added in the panel are archived in plugin data. The archives contain usable access and refresh tokens and rely on OS file permissions. On Windows, uninstall registry entries may be read to locate WorkBuddy. On macOS, Qoder's login Keychain may prompt for access; decryption keys remain in memory. Tokens are sent only to: copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai, api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai, gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh. Local processes can call the 127.0.0.1 gateways and consume account credits."
     },
     "zh-CN": {
       "name": "WTQ Pool",
       "description": "将本机 WorkBuddy、Trae、Qoder 桌面登录接入 PI-Desktop，并在账号不可用时自动切换。",
-      "safetyNotes": "读取本机 WorkBuddy、Trae、Qoder 登录信息，以及用于输入框积分读数的提供商和模型名称。对话内容及所选厂商的账号与设备标识（账号 UID、机器码、设备 ID）会发送给该厂商。面板添加的 WorkBuddy 登录保存在插件数据目录，可连同归档删除。Windows 下可能读取卸载注册表项以定位 WorkBuddy。macOS 下读取 Qoder 登录钥匙串时，系统可能请求授权；解密密钥仅保留在内存。令牌仅发往：copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai、api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai、gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh。同机进程可调用 127.0.0.1 上的网关并消耗账号额度。"
+      "safetyNotes": "读取本机 WorkBuddy、Trae、Qoder 登录信息，以及用于输入框积分读数的提供商和模型名称。对话内容及所选厂商的账号与设备标识（账号 UID、机器码、设备 ID）会发送给该厂商。扫描到的 WorkBuddy 桌面登录和面板添加的登录都会归档到插件数据目录。归档含可用的访问令牌和刷新令牌，由系统文件权限保护。Windows 下可能读取卸载注册表项以定位 WorkBuddy。macOS 下读取 Qoder 登录钥匙串时，系统可能请求授权；解密密钥仅保留在内存。令牌仅发往：copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai、api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai、gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh。同机进程可调用 127.0.0.1 上的网关并消耗账号额度。"
     }
   },
-  "safetyNotes": "Reads local WorkBuddy, Trae and Qoder sign-ins and provider and model names for the composer credit readout. Chat content and the selected vendor's account and device identifiers (account UID, machine ID, device ID) are sent to that vendor. Panel-added WorkBuddy sign-ins are stored in plugin data and can be deleted with their archives. On Windows, uninstall registry entries may be read to locate WorkBuddy. On macOS, Qoder's login Keychain may prompt for access; decryption keys remain in memory. Tokens are sent only to: copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai, api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai, gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh. Local processes can call the 127.0.0.1 gateways and consume account credits.",
+  "safetyNotes": "Reads local WorkBuddy, Trae and Qoder sign-ins and provider and model names for the composer credit readout. Chat content and the selected vendor's account and device identifiers (account UID, machine ID, device ID) are sent to that vendor. WorkBuddy desktop sign-ins found during scans and sign-ins added in the panel are archived in plugin data. The archives contain usable access and refresh tokens and rely on OS file permissions. On Windows, uninstall registry entries may be read to locate WorkBuddy. On macOS, Qoder's login Keychain may prompt for access; decryption keys remain in memory. Tokens are sent only to: copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai, api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai, gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh. Local processes can call the 127.0.0.1 gateways and consume account credits.",
   "ui": {
     "panel": "renderer/index.html",
     "title": {
@@ -123,10 +123,6 @@
           {
             "label": "优先使用临期积分",
             "value": "expiry"
-          },
-          {
-            "label": "同一对话固定账号",
-            "value": "sticky"
           }
         ]
       },
@@ -160,5 +156,5 @@
     ],
     "providers": []
   },
-  "changelog": "1.4.2：修复账号选择随名单变化失效、同名账号状态串用、过期登录副本覆盖、Trae 部分目录刷新和 WorkBuddy 错误连接释放。修复面板轮询与输入框积分竞态。保持面板位置，清空别名恢复默认名称，修复登录文件冲突、导入覆盖续期登录和旧锁标记，隐藏诊断中的敏感信息。"
+  "changelog": "1.4.3 新增令牌到期时间、积分、名称排序，支持单行账号与分区展开折叠。修复设置保存冲突、模型目录刷新和输入框积分显示。"
 }

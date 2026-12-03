@@ -19,6 +19,7 @@ const os = require('node:os')
 const path = require('node:path')
 const vm = require('node:vm')
 const { createRequire } = require('node:module')
+const { EventEmitter, once } = require('node:events')
 
 const root = path.resolve(__dirname, '..')
 
@@ -31,6 +32,14 @@ const root = path.resolve(__dirname, '..')
  * through JSON rebuilds it in this context's own terms.
  */
 const json = (value) => JSON.parse(JSON.stringify(value))
+
+test('a saved conversation mode loads as priority and updates its stored selection', async t => {
+  const entry = loadEntry({ settings: { enabled: false, distribution: 'sticky' } })
+  t.after(async () => { await entry.read('onUnload()'); entry.cleanup() })
+  await entry.read('onLoad()')
+  assert.equal((await entry.read('onPanelInvoke("xd.state")')).distribution, 'priority')
+  assert.equal(entry.getSettingsDocument().distribution, 'priority')
+})
 
 /**
  * Load the plugin entry in an isolated context.
@@ -88,7 +97,7 @@ function loadEntry(options = {}) {
   vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), context)
   return {
     logs, temporary,
-    setReadFails() { readFails = true },
+    setReadFails(value = true) { readFails = value },
     setDocument(value) { settingsDocument = value },
     getSettingsDocument: () => settingsDocument,
     /** Keep every later read pending until the returned release is called. */
@@ -244,7 +253,7 @@ test('a replacement load waits for an in-flight settings write', async () => {
 })
 
 test('a host settings edit is applied while the service is stopped', async () => {
-  const entry = loadEntry()
+  const entry = loadEntry({ settings: { cooldownSeconds: 120 } })
   try {
     entry.read(`
       core.pool = { applyConfig: () => false, applyRemoved() {}, prefer() {}, clear() {} }
@@ -420,7 +429,7 @@ test('a settings read from a previous activation cannot refresh its replacement'
       scheduleRefresh = () => { refreshes += 1 }
     `)
     const old = entry.read('onHostSettingsChanged({ sourceWorkbuddy: true })')
-    entry.read('localSettingsRevision++; releaseQueue()')
+    entry.read('releaseQueue()')
     await entry.read('started')
     entry.read('loadGeneration = 2; settings = { sourceWorkbuddy: false }; releaseRead({ sourceWorkbuddy: true })')
     assert.equal(await old, false)
@@ -453,7 +462,7 @@ test('a completed settings read cannot reconcile a replacement activation', asyn
       scheduleRefresh = () => { refreshes++ }
     `)
     const old = entry.read('onHostSettingsChanged({ cooldownSeconds: 120 })')
-    entry.read('localSettingsRevision++; releaseQueue()')
+    entry.read('releaseQueue()')
     assert.equal(await old, false)
     assert.equal(entry.read('settings.cooldownSeconds'), 30)
     assert.equal(entry.read('applied'), 0, 'a previous event must not apply settings to the replacement')
@@ -579,7 +588,9 @@ test('a host edit that raced a local save is re-read, not dropped', async () => 
     assert.equal(current.cooldownSeconds, 120, 'the host edit that raced the save must land too')
     for (const patch of [{ disabledRegions: ['workbuddy:cn'] }, { enabled: false }]) {
       entry.read('growthRead = { rows: [] }')
-      await entry.read('onHostSettingsChanged(' + JSON.stringify({ ...json(entry.read('settings')), ...patch }) + ')')
+      const changed = { ...entry.getSettingsDocument(), ...patch }
+      entry.setDocument(changed)
+      await entry.read('onHostSettingsChanged(' + JSON.stringify(changed) + ')')
       assert.equal(entry.read('growthRead'), null, 'host scope changes invalidate the growth read')
     }
   } finally {
@@ -888,7 +899,7 @@ test('a Trae model that states a credit rate carries it to the panel', () => {
     // The shape the directory reader produces: `creditMultiplier` only when the
     // row stated one, so the second model stands for the rows that state none.
     entry.read('traeGateways.set("cn", { gateway: { models: () => ['
-      + '{ id: "doubao-seed-evolving", name: "Doubao Seed Evolving", contextWindow: 256000, maxTokens: 32000, creditMultiplier: 0.79 },'
+      + '{ id: "doubao-seed-evolving", name: "Doubao Seed Evolving", contextWindow: 256000, maxTokens: 32000, creditMultiplier: 0.79, requiredPlans: ["Pro", "Ultra"] },'
       + '{ id: "kimi-k3", name: "Kimi K3", contextWindow: 256000, maxTokens: 32000 }'
       + '] } })')
 
@@ -897,6 +908,7 @@ test('a Trae model that states a credit rate carries it to the panel', () => {
     const unrated = [...roster].find((row) => row.id === 'kimi-k3')
     assert.equal(rated.multiplier, 0.79,
       'a model the directory prices must reach the panel with that price')
+    assert.deepEqual(Array.from(rated.requiredPlans || []), ['Pro', 'Ultra'])
     assert.equal(unrated.multiplier, undefined,
       'a model the directory does not price must stay unlabelled, not read as free')
 
@@ -907,6 +919,19 @@ test('a Trae model that states a credit rate carries it to the panel', () => {
     assert.equal(row.name, 'Doubao Seed Evolving · x0.79',
       'the picker must show the same cost suffix for a Trae model as for a WorkBuddy one')
   } finally {
+    entry.cleanup()
+  }
+})
+
+test('the account watcher runs only while WorkBuddy has an enabled region', () => {
+  const entry = loadEntry()
+  try {
+    entry.read('serviceStopped = false; settings = { sourceWorkbuddy: false }; startAccountWatch()')
+    assert.equal(entry.read('accountWatchTimer'), null)
+    entry.read('settings = { sourceWorkbuddy: true }; startAccountWatch()')
+    assert.notEqual(entry.read('accountWatchTimer'), null)
+  } finally {
+    entry.read('stopAccountWatch()')
     entry.cleanup()
   }
 })
@@ -1083,3 +1108,353 @@ test('refreshing disabled WorkBuddy regions does not discover or archive sign-in
   }
 })
 
+
+test('service start releases the listening WorkBuddy gateway when settings changed to disabled', async (t) => {
+  const net = require('node:net')
+  const entry = loadEntry()
+  t.after(async () => { await entry.read('module.exports.onUnload()'); entry.cleanup() })
+  const auth = path.join(entry.temporary, 'empty-auth')
+  fs.mkdirSync(auth)
+  const initial = { enabled: true, authFile: path.join(auth, 'fixture.info'), sourceTrae: false,
+    sourceQoder: false, disabledRegions: ['workbuddy:global'], autoCheckin: { enabled: true } }
+  entry.setDocument(initial)
+  let service
+  entry.read('pi').services.register = registered => { service = registered }
+  entry.read('reservePort = async () => 0')
+  await entry.read('module.exports.onLoad()')
+  const port = Number(new URL(entry.read('runtimes.get("cn").baseUrl')).port)
+  async function connect() {
+    const socket = net.createConnection({ host: '127.0.0.1', port })
+    try { await once(socket, 'connect') } finally { socket.destroy() }
+  }
+  await connect()
+  entry.setDocument({ ...initial, enabled: false })
+  await service.start()
+  await assert.rejects(connect(), { code: 'ECONNREFUSED' })
+  assert.equal(entry.read('autoCheckinTimer'), null)
+})
+
+test('saving only an alias keeps following the full catalog when the partial roster grows', async (t) => {
+  const entry = loadEntry({ settings: { enabled: false } })
+  t.after(async () => { await entry.read('module.exports.onUnload()'); entry.cleanup() })
+  await entry.read('module.exports.onLoad()')
+  const save = selection => entry.read('module.exports').onPanelInvoke('xd.saveModels', {
+    gateway: 'trae:cn', knownModelIds: ['shown'], selection,
+  })
+  await save({ enabledModelIds: ['shown'], overrides: { shown: { alias: 'My model' } } })
+  const stored = entry.getSettingsDocument().modelSelection['trae:cn']
+  assert.equal(stored.overrides.shown.alias, 'My model')
+  assert.equal(stored.enabledModelIds, undefined)
+  entry.read(`traeGateways.set('cn', { gateway: { models: () => [{ id: 'shown' }, { id: 'new' }], close() {} } })`)
+  assert.deepEqual(Array.from(entry.read('traeDeclarationModels("cn")'), row => row.name), ['My model', 'new'])
+})
+
+test('the published Trae roster follows the visible selection when a saved model becomes a helper', (t) => {
+  const entry = loadEntry()
+  t.after(() => entry.cleanup())
+  entry.read(`const directory = [{ id: 'summary', name: 'Summary' }, { id: 'model-a', name: 'Model A' }];
+    traeGateways.set('cn', { gateway: { models: () => directory } });
+    settings.modelSelection = { 'trae:cn': { enabledModelIds: ['summary'] } }`)
+  const editor = entry.read('sourcePublishedModels("trae:cn", directory, traeNativeOf)')
+  assert.deepEqual(Array.from(editor.roster, row => row.id), ['model-a'])
+  assert.equal(editor.selection.enabledModelIds, undefined)
+  assert.deepEqual(Array.from(entry.read('traeDeclarationModels("cn")'), row => row.id), ['model-a'])
+  entry.read('settings.modelSelection["trae:cn"].enabledModelIds = []')
+  assert.deepEqual(Array.from(entry.read('traeDeclarationModels("cn")')), [])
+})
+
+test('a delayed host settings notification preserves a completed composer save', async (t) => {
+  const entry = loadEntry({ settings: { enabled: false, showComposerPoints: false } })
+  t.after(async () => { await entry.read('module.exports.onUnload()'); entry.cleanup() })
+  const events = new EventEmitter()
+  entry.read('pi').events = events
+  await entry.read('module.exports.onLoad()')
+  const notification = { enabled: false, showComposerPoints: false, cooldownSeconds: 120 }
+  entry.setDocument(notification)
+  await entry.read('module.exports.onPanelInvoke("xd.setComposerPoints", { enabled: true })')
+  events.emit('plugin:settingsChanged', notification)
+  await entry.read('writeChain')
+  const state = await entry.read('module.exports.onPanelInvoke("xd.state")')
+  assert.equal(state.showComposerPoints, true, 'the delayed event must keep the saved switch on')
+  assert.equal(entry.read('cooldownMs()'), 120000)
+  assert.deepEqual(entry.getSettingsDocument(), { ...notification, showComposerPoints: true })
+})
+
+test('access scope on cold load, service start and settings recovery', async t => {
+  for (const unavailable of [true, false]) await t.test(unavailable ? 'unavailable host' : 'valid empty document', async t => {
+    const scans = []
+    const accounts = require('../lib/accounts')
+    const entry = loadEntry({ require: { './lib/accounts': {
+      ...accounts, WorkBuddyAccountPool: class extends accounts.WorkBuddyAccountPool {
+        async scan() { scans.push('scan'); return [] }
+      },
+    } } })
+    t.after(async () => { await entry.read('onUnload()'); entry.cleanup() })
+    entry.read(`globalThis.started = []; scheduleRefresh = () => {};
+      startRuntimes = async () => started.push(...activeRegions());
+      reconcileTraeGateways = async () => started.push(...activeTraeRegions());
+      reconcileQoderGateways = async () => started.push(...activeQoderRegions());`)
+    entry.setReadFails(unavailable)
+    await entry.read('onLoad()')
+    await entry.read('onServiceStart()')
+    const all = ['cn', 'ai', 'cn', 'global', 'cn', 'global']
+    assert.deepEqual(json(entry.read('started')), unavailable ? [] : [...all, ...all])
+    assert.equal(scans.length, unavailable ? 0 : 2)
+    if (unavailable) {
+      entry.setReadFails(false)
+      entry.setDocument({ sourceWorkbuddy: false, sourceQoder: false, disabledRegions: ['trae:cn'] })
+      await entry.read('onHostSettingsChanged({})')
+      assert.deepEqual(json(entry.read('started')), ['ai'])
+      entry.setReadFails()
+      await entry.read('onServiceStart()')
+      assert.deepEqual(json(entry.read('started')), ['ai', 'ai'])
+    }
+  })
+})
+
+test('rescan during startup waits for the pool to adopt the loaded region scope', async t => {
+  const entering = Promise.withResolvers(), data = Promise.withResolvers()
+  const accounts = require('../lib/accounts')
+  let auth
+  const entry = loadEntry({
+    settings: { sourceTrae: false, sourceQoder: false, disabledRegions: ['workbuddy:global'] },
+    getDataPath: async () => { entering.resolve(); return data.promise },
+    require: { './lib/accounts': { ...accounts, WorkBuddyAccountPool: class extends accounts.WorkBuddyAccountPool {
+      constructor(options) { super({ ...options, authDirs: [auth] }) }
+    } } },
+  })
+  t.after(async () => { data.resolve(''); await entry.read('onUnload()'); entry.cleanup() })
+  auth = path.join(entry.temporary, 'auth')
+  fs.mkdirSync(auth)
+  fs.writeFileSync(path.join(auth, 'workbuddy-desktop-ai.info'), JSON.stringify({
+    auth: { accessToken: 'fixture', domain: 'workbuddy.ai', expiresAt: Date.now() + 3600000 },
+    account: { uin: 'fixture-global' },
+  }))
+  entry.read(`publishDeclarationEarly = startRuntimes = reconcileTraeGateways = reconcileQoderGateways = async () => {};
+    syncDeclaration = () => ({}); statusDocument = async () => ({});`)
+  const loading = entry.read('onLoad()')
+  await entering.promise
+  await entry.read('onPanelInvoke("xd.rescan")')
+  assert.deepEqual(Array.from(entry.read('core.pool.list()')), [])
+  data.resolve('')
+  await loading
+})
+
+test('cold settings failure retries on the refresh timer and recovers only the enabled regions', async t => {
+  const entry = loadEntry()
+  t.after(async () => { await entry.read('onUnload()'); entry.cleanup() })
+  entry.read(`globalThis.started = []; globalThis.watched = 0;
+    startAccountWatch = () => { watched += 1 };
+    reconcileTraeGateways = async () => started.push(...activeTraeRegions());
+    reconcileQoderGateways = async () => started.push(...activeQoderRegions());
+    refreshSourceAccounts = async () => {}; statusDocument = async () => ({});`)
+  entry.setReadFails()
+  await entry.read('onLoad()')
+  await entry.read('onServiceStart()')
+  assert.deepEqual(json(entry.read('started')), [])
+  // Leave the host unavailable through one retry, then let the next one recover.
+  await new Promise(resolve => setTimeout(resolve, 1200))
+  assert.deepEqual(json(entry.read('started')), [])
+  entry.setDocument({ sourceWorkbuddy: false, sourceQoder: false, disabledRegions: ['trae:cn'] })
+  entry.setReadFails(false)
+  await t.waitFor(() => assert.deepEqual(json(entry.read('started')), ['ai']), { timeout: 3000 })
+  assert.equal(entry.read('watched'), 1)
+})
+
+test('source probes stop pending identity and usage requests when their region is disabled', async t => {
+  for (const [source, region] of [['trae', 'cn'], ['trae', 'ai'], ['qoder', 'cn']]) await t.test(source + ':' + region, async t => {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers()
+    const requests = []
+    const fetchImpl = async (url, { signal }) => {
+      signal.throwIfAborted()
+      requests.push(new URL(url).pathname)
+      entered.resolve()
+      await release.promise
+      signal.throwIfAborted()
+      throw new Error('fixture usage unavailable')
+    }
+    const identity = async () => {
+      entered.resolve(); await release.promise
+      return { machineId: 'fixture', deviceId: 'fixture', platform: 'win32' }
+    }
+    const upstream = require('../lib/' + (source === 'trae' ? 'trae-upstream' : 'qoder-client') + '')
+    class Client extends upstream[(source === 'trae' ? 'TraeSoloUpstreamClient' : 'QoderUpstreamClient')] {
+      constructor(options) { super({ ...options, fetchImpl, identity }) }
+    }
+    const settings = { sourceWorkbuddy: false, sourceTrae: source === 'trae', sourceQoder: source === 'qoder' }
+    const entry = loadEntry({ settings, require: { [('./lib/' + (source === 'trae' ? 'trae-upstream' : 'qoder-client'))]: { ...upstream, [(source === 'trae' ? 'TraeSoloUpstreamClient' : 'QoderUpstreamClient')]: Client } } })
+    t.after(() => entry.cleanup())
+    await entry.read('adoptHostSettings()')
+    const credential = { edition: region === 'cn' ? 'cn' : 'sg', region, source: 'desktop',
+      userId: 'fixture', userID: 'fixture', accessToken: 'fixture-token', token: 'fixture-token' }
+    const probe = entry.read('refreshSourceRow')(source, credential, { id: 'fixture', region }, () => true)
+    try {
+      await entered.promise
+      entry.setDocument({ ...settings, disabledRegions: [source + ':' + region] })
+      await entry.read('adoptHostSettings()')
+    } finally { release.resolve() }
+    await probe
+    assert.deepEqual(requests, source === 'qoder' ? ['/sash/api/v2/me/usage'] : [])
+  })
+})
+
+for (const source of ['trae', 'qoder']) {
+  test(`access scope retires a pending ${source} refresh across source and region switches`, async t => {
+    for (const channel of ['xd.setSource', 'xd.setRegionEnabled']) await t.test(channel, async t => {
+      let pending, entered
+      const calls = []
+      const credential = { edition: 'cn', region: 'cn', source: 'desktop', name: 'fixture', userId: 'a', userID: 'a' }
+      const result = { credentials: [credential], failures: [] }
+      const discover = async () => { entered.resolve(); return pending ? pending.promise : result }
+      class TraeClient {
+        async fetchCheckinStatus() { calls.push('status'); return {} }
+        async fetchUsageSummary() { calls.push('usage'); return { packs: [] } }
+      }
+      class QoderClient {
+        async fetchUsage() { calls.push('usage'); return { dedicatedPackages: [] } }
+      }
+      const entry = loadEntry({ settings: { sourceWorkbuddy: false, sourceTrae: source === 'trae', sourceQoder: source === 'qoder' }, require: {
+        './lib/trae-discovery': { ...require('../lib/trae-discovery'), discoverTraeCredentials: discover },
+        './lib/qoder-credentials': { ...require('../lib/qoder-credentials'), discoverQoderCredentials: discover },
+        './lib/trae-upstream': { ...require('../lib/trae-upstream'), TraeSoloUpstreamClient: TraeClient },
+        './lib/qoder-client': { ...require('../lib/qoder-client'), QoderUpstreamClient: QoderClient },
+      } })
+      t.after(() => entry.cleanup())
+      entry.read(`serviceStopped = false; core.pool = new WorkBuddyAccountPool({ authDirs: [__dirname] });
+        scheduleRefresh = startAccountWatch = applyAutoCheckin = () => {};
+        reconcileTraeGateways = reconcileQoderGateways = refreshAll = async () => {};
+        statusDocument = async () => ({});`)
+      await entry.read('adoptHostSettings()')
+      const toggle = enabled => entry.read('onPanelInvoke')(channel, { source, region: 'cn', enabled })
+      for (const restoreBeforeRelease of [false, true]) {
+        pending = Promise.withResolvers()
+        entered = Promise.withResolvers()
+        // The first discovery pauses, while the next refresh may run normally.
+        const old = entry.read('refreshSourceAccounts()')
+        await entered.promise
+        await toggle(false)
+        if (restoreBeforeRelease) await toggle(true)
+        pending.resolve(result)
+        pending = null
+        await old
+        assert.deepEqual(calls, [], 'retired discovery must issue zero queries')
+        if (!restoreBeforeRelease) await toggle(true)
+        await entry.read('refreshSourceAccounts()')
+        assert.deepEqual(calls.splice(0), source === 'trae' ? ['status', 'usage'] : ['usage'])
+        assert.equal(entry.read(`${source}AccountRows.length`), 1)
+      }
+    })
+  })
+}
+
+test('access scope in diagnostics for parked and restored regions', async t => {
+  for (const [source, overseas] of [['trae', 'ai'], ['qoder', 'global']]) await t.test(source, async t => {
+    const calls = []
+    const discover = async (_candidates, regions) => {
+      calls.push(regions ? Array.from(regions) : 'all')
+      const credentials = [{ edition: 'cn', region: 'cn' }, { edition: 'sg', region: overseas }]
+      return { credentials: credentials.filter(c => !regions || regions.includes(c.region)), failures: [] }
+    }
+    const entry = loadEntry({ require: {
+      './lib/trae-discovery': { ...require('../lib/trae-discovery'), discoverTraeCredentials: discover },
+      './lib/qoder-credentials': { ...require('../lib/qoder-credentials'), discoverQoderCredentials: discover },
+    } })
+    t.after(() => entry.cleanup())
+    const check = async disabledRegions => {
+      entry.setDocument({ disabledRegions }); await entry.read('adoptHostSettings()')
+      return entry.read(`${source}DoctorDetail()`)
+    }
+    const off = await check([`${source}:cn`, `${source}:${overseas}`])
+    assert.deepEqual(calls, [])
+    assert.equal(off.ok, true)
+    const one = await check([`${source}:cn`])
+    assert.deepEqual(calls, [[overseas]])
+    assert.match(one.detail, new RegExp(`accounts: 1 \\(${overseas}: 1\\)`))
+    assert.match((await check([])).detail, /accounts: 2/)
+  })
+})
+
+test('retired account deletion stops before touching replacement settings and pool', async t => {
+  for (const stage of ['delete', 'rescan', 'settings']) await t.test(stage, async t => {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers()
+    const entry = loadEntry()
+    t.after(() => entry.cleanup())
+    entry.read(`serviceStopped = false;
+      core.pool = { list: () => [{ id: 'same' }], storedIds: id => [id], ownsSignIn: () => true,
+        removeOwnSignIn: async () => true, rescan: async () => [], clear() {}, applyConfig() {}, prefer() {} };
+      statusDocument = async () => ({});`)
+    const hold = async () => { entered.resolve(); await release.promise }
+    const pool = entry.read('core.pool')
+    const bridge = entry.read('pi').plugin
+    if (stage === 'settings') {
+      const write = bridge.setSettings
+      bridge.setSettings = async patch => { await write(patch); await hold() }
+    } else {
+      pool[stage === 'delete' ? 'removeOwnSignIn' : 'rescan'] = async () => { await hold(); return stage === 'delete' ? true : [] }
+    }
+    const pending = entry.read('onPanelInvoke')('xd.setAccountState', { region: 'cn', accountId: 'same', state: 'deleted' })
+    const stopped = assert.rejects(pending, { code: 'STOPPED' })
+    await entered.promise
+    await entry.read('module.exports.onUnload()')
+    const replacement = { disabledAccountIds: ['same', 'other'], creditReserves: { same: 70, other: 30 },
+      preferredAccountIds: { cn: 'same', global: 'other' } }
+    entry.setDocument(replacement)
+    await entry.read('adoptHostSettings()')
+    entry.read(`serviceStopped = false; globalThis.actions = [];
+      core.pool = { rescan: async () => { actions.push('rescan'); return [] },
+        applyConfig: () => actions.push('apply'), prefer: () => actions.push('prefer') };`)
+    bridge.setSettings = async () => { entry.read('actions').push('settings-write') }
+    bridge.setCreditReserve = async () => { entry.read('actions').push('reserve-write'); return replacement.creditReserves }
+    release.resolve()
+    await stopped
+    assert.deepEqual(JSON.parse(JSON.stringify(entry.getSettingsDocument())), replacement)
+    assert.deepEqual(Array.from(entry.read('actions')), [])
+  })
+})
+
+test('a login write finishing after unload cannot rescan the retired pool', async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const accounts = require('../lib/accounts')
+  const entry = loadEntry({ require: {
+    './lib/accounts': { ...accounts, writeOwnSignIn: async () => { entered.resolve(); await release.promise } },
+    './lib/login': { pollDeviceLogin: async () => ({ status: 'ok', signIn: { nickname: 'Fixture', region: 'cn' } }) },
+  } })
+  t.after(() => entry.cleanup())
+  entry.read(`serviceStopped = false; dataPath = 'fixture'; globalThis.scans = 0;
+    core.pool = { clear() {}, rescan: async () => { scans++; return [] } };
+    deviceLogins.set('cn', { state: 'fixture', at: Date.now() });
+    statusDocument = async () => ({});`)
+  const pending = entry.read('onPanelInvoke')('xd.pollLogin', { realm: 'cn' })
+  const stopped = assert.rejects(pending, { code: 'STOPPED' })
+  await entered.promise
+  await entry.read('module.exports.onUnload()')
+  release.resolve()
+  await stopped
+  assert.equal(entry.read('scans'), 0)
+})
+
+test('account preference survives a competing panel choice while the former account is retired', async t => {
+  for (const state of ['disabled', 'removed', 'deleted']) await t.test(state, async t => {
+    const entry = loadEntry({ settings: { preferredAccountIds: { cn: 'old', global: 'other' } } })
+    t.after(() => entry.cleanup())
+    entry.read(`serviceStopped = false; globalThis.pick = 'old'; core.pool = { list: () => [{ id: 'old' }, { id: 'new' }],
+      storedIds: id => [id], applyConfig() {}, applyRemoved() {}, prefer: id => { pick = id },
+      ownsSignIn: () => true, removeOwnSignIn: async () => true, rescan: async () => [] };
+      statusDocument = async () => ({});`)
+    await entry.read('adoptHostSettings()')
+    const invoke = entry.read('onPanelInvoke')
+    const host = entry.read('pi').plugin
+    const write = host.setSettings
+    let choose
+    host.setSettings = async patch => {
+      await write(patch)
+      if ((state === 'deleted' ? 'creditReserves' : 'removedAccounts') in patch) {
+        choose = invoke('xd.preferAccount', { region: 'cn', accountId: 'new' })
+      }
+    }
+    await invoke('xd.setAccountState', { region: 'cn', accountId: 'old', state })
+    await choose
+    assert.deepEqual(json(entry.getSettingsDocument().preferredAccountIds), { cn: 'new', global: 'other' })
+    assert.equal(entry.read('pick'), 'new')
+  })
+})

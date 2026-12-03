@@ -652,7 +652,9 @@ test('a deleted account is not remembered as switched off when it is added again
     // The user switches it off and pins a credit floor to it, then deletes it.
     await plugin.onPanelInvoke('xd.setAccountState', { region: 'cn', accountId: id, state: 'disabled' })
     await plugin.onPanelInvoke('xd.setCreditReserve', { region: 'cn', accountId: id, reserve: 500 })
+    settings.preferredAccountIds = { cn: id }
     const deleted = await plugin.onPanelInvoke('xd.setAccountState', { region: 'cn', accountId: id, state: 'deleted' })
+    assert.equal(settings.preferredAccountIds.cn, undefined, 'deletion reads the latest host preference before clearing it')
     assert.ok(!deleted.accounts.some((account) => account.id === id), 'the account must be gone from the document')
 
     // Signing the same account in again hands back the same id.

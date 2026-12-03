@@ -8,13 +8,14 @@ const ts = require('typescript')
 const file = ts.createSourceFile('composer.mjs', fs.readFileSync(path.join(__dirname, '../renderer/composer.mjs'), 'utf8'), ts.ScriptTarget.Latest, true)
 const component = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name.text === 'ComposerPoints').getText(file)
 
-function fixture() {
+function fixture(points) {
   const latest = { show: true, source: 'workbuddy', region: 'cn', total: 1000, accounts: [] }
   const states = ['model-a', latest, true, {}, '', '', false]
   const refs = []
   const effects = []
   let stateIndex, refIndex, tree, picked
   const requests = []
+  const timers = []
   const context = vm.createContext({
     React: { createElement: (tag, props, ...children) => ({ tag, props, children }) },
     useState(initial) {
@@ -26,10 +27,10 @@ function fixture() {
     useEffect(effect) { effects.push(effect) },
     currentLocale: () => 'en', words: () => ({ refused: 'refused', saved: 'saved', unavailable: 'unavailable' }),
     chipText: data => String(data.total), accountTable: (_h, _data, pick) => { picked = pick; return null },
-    host: { dispatch: (_channel, request) => request.method === 'xd.composerPoints' ? Promise.resolve(latest)
+    host: { dispatch: (_channel, request) => request.method === 'xd.composerPoints' ? (points ? points() : Promise.resolve(latest))
       : new Promise((resolve, reject) => requests.push({ resolve, reject, request: JSON.parse(JSON.stringify(request)) })) },
     REFRESH_INTERVAL_MS: 300000, WARMUP_INTERVAL_MS: 5000, WARMUP_WINDOW_MS: 120000,
-    setTimeout: () => 1, clearTimeout() {},
+    setTimeout: (run, ms) => timers.push({ run, ms }), clearTimeout() {},
   })
   vm.runInContext(component, context)
   function render(chip = states[0]) {
@@ -41,7 +42,7 @@ function fixture() {
   }
   render()
   return {
-    states, latest, render, requests,
+    states, latest, render, requests, timers,
     resolve: (value, index = 0) => requests[index].resolve(value),
     reject: error => requests[0].reject(error),
     refresh: () => tree.children[1].children[0].children[1].props.onClick(),
@@ -94,4 +95,35 @@ test('PI composer releases refresh state on a model change and ignores the old c
   view.resolve({ show: true, total: 2000 }, 1)
   await new Promise(setImmediate)
   assert.equal(view.states[6], false)
+})
+
+test('a transient composer read retries promptly and returns to the settled cadence', async () => {
+  let calls = 0
+  const answer = { show: true, ours: true, total: 42 }
+  const view = fixture(() => ++calls === 1 ? Promise.reject(new Error('relay busy')) : Promise.resolve(answer))
+  view.changeModel('fixture')
+  await new Promise(setImmediate)
+  assert.equal(view.timers.at(-1).ms, 5000)
+  view.timers.at(-1).run()
+  await new Promise(setImmediate)
+  assert.equal(view.states[1], answer)
+  assert.equal(view.timers.at(-1).ms, 300000)
+})
+
+test('hiding the composer chip closes its open popup across a later re-enable', async () => {
+  let answer = { show: true, ours: true, total: 42 }
+  const view = fixture(() => Promise.resolve(answer))
+  view.changeModel('fixture')
+  await new Promise(setImmediate)
+  view.open()
+  assert.equal(view.states[2], true)
+  answer = { enabled: false, show: false, ours: false }
+  view.timers.at(-1).run()
+  await new Promise(setImmediate)
+  assert.equal(view.states[1], null)
+  answer = { show: true, ours: true, total: 43 }
+  view.timers.at(-1).run()
+  await new Promise(setImmediate)
+  assert.equal(view.states[1], answer)
+  assert.equal(view.states[2], false, 'showing the chip again must wait for a click to reopen the popup')
 })

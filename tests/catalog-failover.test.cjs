@@ -83,10 +83,13 @@ test('WorkBuddy reads the live model directory after the first sign-in times out
   }
 })
 test('Qoder account totals include every dedicated resource package', async (t) => {
-  t.mock.method(QoderUpstreamClient.prototype, 'fetchUsage', async () => ({
-    dedicatedPackages: [1, 2, 3, 4].map(index => ({ name: 'Pack ' + index, total: 10, remaining: 10 })),
-  }))
-  t.mock.method(QoderUpstreamClient.prototype, 'fetchCampaigns', async () => ({ campaigns: [] }))
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    requests.push(new URL(url).pathname)
+    return Response.json({ dedicated_resource_packages: [1, 2, 3, 4].map(index => ({
+      id: 'pack-' + index, name: 'Pack ' + index, total: 10, remaining: 10,
+    })) })
+  })
   const entry = path.resolve(__dirname, '../main.js')
   const context = vm.createContext({
     require: createRequire(entry), module: { exports: {} }, __dirname,
@@ -97,6 +100,8 @@ test('Qoder account totals include every dedicated resource package', async (t) 
   const row = await context.qoderRowProbe({ region: 'cn', userID: 'fixture', token: 'fixture', name: '', email: '' })
   assert.equal(row.usage.credits.total, 40)
   assert.equal(row.usage.credits.packages.length, 4)
+  assert.deepEqual(requests, ['/sash/api/v2/me/usage'])
+  assert.equal(row.checkin, undefined)
 })
 
 for (const source of ['trae', 'qoder']) test(`${source} manual model refresh bypasses the directory cache`, async (t) => {
@@ -185,10 +190,12 @@ for (const source of ['trae', 'qoder']) test(`${source} composer refresh preserv
   const credential = name => ({ region: 'cn', edition: 'cn', source: 'desktop', userId: name, userID: name, accountName: name, name })
   const abroad = { ...credential('existing'), region: 'global', edition: 'sg', userId: 'overseas', userID: 'overseas' }
   let credentials
-  const discover = async () => ({ credentials, failures: [] })
+  const discover = regionOf => async (_candidates, regions) => ({
+    credentials: credentials.filter(credential => regions.includes(regionOf(credential))), failures: [],
+  })
   const overrides = {
-    './lib/trae-discovery': { ...baseRequire('./lib/trae-discovery'), discoverTraeCredentials: discover },
-    './lib/qoder-credentials': { ...baseRequire('./lib/qoder-credentials'), discoverQoderCredentials: discover },
+    './lib/trae-discovery': { ...baseRequire('./lib/trae-discovery'), discoverTraeCredentials: discover(baseRequire('./lib/trae-discovery').traeRegionOfCredential) },
+    './lib/qoder-credentials': { ...baseRequire('./lib/qoder-credentials'), discoverQoderCredentials: discover(credential => credential.region) },
   }
   const context = vm.createContext({
     require: name => overrides[name] ?? baseRequire(name), module: { exports: {} }, __dirname,
@@ -200,13 +207,15 @@ for (const source of ['trae', 'qoder']) test(`${source} composer refresh preserv
   context.delay = async () => {}
   const other = source === 'trae' ? 'qoder' : 'trae'
   const probe = total => ({ usage: { credits: { total, packages: [{ remain: total, expiresAtMs: Date.now() + total * 1000 }] } } })
-  const balances = source => Object.fromEntries(vm.runInContext(source + 'AccountRows', context).map(row => [row.label, row.usage.credits.total]))
+  const balances = (source, key = 'id') => Object.fromEntries(vm.runInContext(source + 'AccountRows', context).map(row => [row[key], row.usage.credits.total]))
   for (const order of [[0, 1], [1, 0]]) {
     credentials = [credential('existing'), abroad]
     vm.runInContext('settings.disabledRegions = []', context)
     context.traeRowProbe = context.qoderRowProbe = async () => probe(3)
     await context.refreshSourceAccounts(1)
-    assert.deepEqual(balances(source), { 'existing#existing': 3, 'existing#overseas': 3 })
+    assert.deepEqual(balances(source, 'label'), { 'existing#existing': 3, 'existing#overseas': 3 })
+    const existingIds = Object.fromEntries([source, other].map(kind => [kind,
+      vm.runInContext(kind + 'AccountRows', context).find(row => row.region === 'cn').id]))
     credentials.push(credential('added'))
     vm.runInContext('settings.disabledRegions = ["trae:ai", "qoder:global"]', context)
     const release = []
@@ -217,16 +226,19 @@ for (const source of ['trae', 'qoder']) test(`${source} composer refresh preserv
     work.push(context.composerRefreshWork({ source, region: 'cn' }))
     await new Promise(resolve => setImmediate(resolve))
     for (const index of order) { release[index](probe(index === 0 ? 1 : 42)); await work[index] }
-    assert.deepEqual(balances(source), { 'existing#existing': 42, added: 8 })
-    assert.deepEqual(balances(other), { 'existing#existing': 11, added: 11 })
+    const addedId = kind => vm.runInContext(kind + 'AccountRows', context).find(row => row.label === 'added').id
+    assert.deepEqual(balances(source), { [existingIds[source]]: 42, [addedId(source)]: 8 })
+    assert.deepEqual(balances(other), { [existingIds[other]]: 11, [addedId(other)]: 11 })
     const row = vm.runInContext(source + 'AccountRows', context)[0]
     assert.equal(vm.runInContext(`sourceCreditExpiry.get(accountStateKey('${source}', 'cn', '${row.id}'))`, context), row.usage.credits.packages[0].expiresAtMs)
-    const refreshing = context.composerRefreshWork({ source, region: 'cn' })
-    await new Promise(resolve => setImmediate(resolve))
-    context.markSourceCheckinRow(source, row.id, row.region, { outcome: 'claimed' })
-    release[2]({ ...probe(1), checkin: { todayCheckedIn: false } })
-    await refreshing
-    assert.equal(row.checkin.todayCheckedIn, true, 'a read started before the claim cannot restore the unclaimed status')
+    if (source === 'trae') {
+      const refreshing = context.composerRefreshWork({ source, region: 'cn' })
+      await new Promise(resolve => setImmediate(resolve))
+      context.markTraeCheckinRow(row.id, row.region, { outcome: 'claimed' })
+      release[2]({ ...probe(1), checkin: { todayCheckedIn: false } })
+      await refreshing
+      assert.equal(row.checkin.todayCheckedIn, true, 'a read started before the claim cannot restore the unclaimed status')
+    }
   }
 })
 

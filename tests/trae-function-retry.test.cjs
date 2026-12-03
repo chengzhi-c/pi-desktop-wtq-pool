@@ -43,7 +43,9 @@ function harness({ refuse, refusal = { code: 4001, message: 'config not found' }
       if (name === 'solo_agent_remote') return new Response(JSON.stringify({ config_info_list: [row('contested', { dev: 256000, out: 16000 })] }), { status: 200, headers: { 'content-type': 'application/json' } })
       return new Response(JSON.stringify({ config_info_list: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
-    if (target.includes('/model')) return new Response(JSON.stringify({ data: { list: [] } }), { status: 200, headers: { 'content-type': 'application/json' } })
+    if (target.includes('/model')) return Response.json({ data: { list: [{
+      function: 'solo_agent', models: [{ name: 'contested', config_source: 1 }],
+    }] } })
     const body = JSON.parse(String(init?.body ?? '{}'))
     attempts.push(body.function)
     maxModes.push(body.extra_info?.v2_max_mode_enabled === true)

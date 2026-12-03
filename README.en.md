@@ -41,7 +41,7 @@ WTQ Pool registers model groups by source and region. When an account is rate-li
 2. In PI-Desktop, open **Extensions**, open the top-right more menu, select **Install package**, and choose the downloaded file.
 3. Re-enable WTQ Pool or restart PI-Desktop to refresh its providers.
 
-Requires PI-Desktop 0.15.0 or later. After upgrading from 1.1.x to 1.2.0, provider IDs changed to `wtqpool-*`; select your models again.
+Requires PI-Desktop 0.16.0 or later for the renderer extension used by the composer balance control. After upgrading from 1.1.x to 1.2.0, provider IDs changed to `wtqpool-*`; select your models again.
 
 ## Usage
 
@@ -51,7 +51,7 @@ Sign in to WorkBuddy, Trae or Qoder, then select **Detect accounts again** in th
 
 WorkBuddy 5.6+ `$wbEncrypted` sign-ins require a key from the local WorkBuddy installation. On Windows, the plugin uses a signed executable with a supported public key on a fixed local drive; elevated processes skip decryption. On macOS, it runs the local app to read the key without verifying its signature; root processes on macOS and Linux also skip decryption. Use a trusted installation.
 
-The panel provides the account pool, models, connection check and growth centre. Each model group publishes up to 64 models. Automatic check-in is off by default, runs at 09:00 Beijing time and can be changed in the panel. Check-in and WorkBuddy **Run now** may use make-up cards or lottery draws. **Refresh now** renews plugin-managed sign-ins issued at least six hours ago or expiring within five minutes; the desktop app renews sign-ins it manages.
+The panel provides the account pool, models, connection check and growth centre. Each model group publishes up to 64 models. Automatic check-in supports WorkBuddy and domestic Trae, is off by default, runs at 09:00 Beijing time and can be changed in the panel. Check-in and WorkBuddy **Run now** may use make-up cards or lottery draws. **Refresh now** renews plugin-managed sign-ins issued at least six hours ago or expiring within five minutes; the desktop app renews sign-ins it manages.
 
 ### Add an account
 
@@ -73,7 +73,8 @@ Expand an account in the growth centre to see this month’s login status. Green
 
 ## Features
 
-- Account distribution: priority, round robin and expiring credits first. WorkBuddy also supports conversation-sticky routing.
+- Sort accounts by token expiry, credit balance or name in either direction. Select a row for details, or expand and collapse the entire region at once.
+- Account distribution: priority, round robin and expiring credits first. Priority starts at the selected account, proceeds downward and wraps to the top.
 - Composer credits show the current account's balance. Click the balance to switch accounts.
 - Model catalogues load at startup and refresh on demand when their cache expires; disabled or signed-out accounts are not probed.
 - Gateways return SSE `chat.completion.chunk` responses.
@@ -104,7 +105,7 @@ The host settings page provides the options below; their definitions and default
 | --- | --- | --- |
 | `enabled` | `true` | Enable the gateways |
 | `sourceWorkbuddy` / `sourceTrae` / `sourceQoder` | `true` | Enable the corresponding source |
-| `distribution` | `priority` | WorkBuddy routing: `priority`, `round-robin`, `expiry` or `sticky` |
+| `distribution` | `priority` | WorkBuddy routing: `priority`, `round-robin` or `expiry` |
 | `cooldownSeconds` | `60` | Rate-limit cooldown |
 | `authFile` | `""` | WorkBuddy sign-in file; empty enables discovery |
 | `showComposerPoints` | `false` | Show the current account's credits in the composer |

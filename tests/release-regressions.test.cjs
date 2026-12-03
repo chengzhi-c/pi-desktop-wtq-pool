@@ -66,6 +66,7 @@ test('a partial startup preserves enabled providers whose directories are still 
   const old = { id: 'wtqpool-qoder-cn', baseUrl: 'http://127.0.0.1:45110/v1', models: [{ id: 'saved-qoder' }] }
   const writes = []
   const context = vm.createContext({
+    settings: {}, unreadSettings: {},
     runtimes: new Map([['cn', { signedIn: true }]]),
     qoderGateways: new Map([['cn', { baseUrl: 'http://127.0.0.1:41871' }]]),
     activeRegions: () => ['cn'], activeTraeRegions: () => [], activeQoderRegions: () => ['cn'],
@@ -95,6 +96,7 @@ test('a cold source keeps its saved row at the preferred port', () => {
   const oldQoder = { id: 'wtqpool-qoder-cn', baseUrl: 'http://127.0.0.1:2/v1', models: [{ id: 'saved-qoder' }] }
   const writes = []
   const context = vm.createContext({
+    settings: {}, unreadSettings: {},
     runtimes: new Map(), gatewayStartFailures: new Map(),
     traeGateways: new Map(), qoderGateways: new Map(), sourceStartFailures: new Map(),
     sourceKey: (s, r) => s + ':' + r,
@@ -131,6 +133,7 @@ test('a partial startup drops the row of a Qoder gateway that has answered', () 
   const old = { id: 'wtqpool-qoder-cn', models: [{ id: 'saved-qoder' }] }
   const writes = []
   const context = vm.createContext({
+    settings: {}, unreadSettings: {},
     runtimes: new Map([['cn', { signedIn: true }]]),
     qoderGateways: new Map([['cn', {}]]),
     activeRegions: () => ['cn'], activeTraeRegions: () => [], activeQoderRegions: () => ['cn'],
@@ -199,8 +202,7 @@ test('a runtime still connecting is warming and a settled signed-out one is not'
     'a region whose gateway could not start must not read as warming')
 })
 
-/** A Qoder gateway whose directory has not answered yet keeps its saved row. */
-test('a Qoder gateway with no error and no roster is warming', () => {
+test('a Qoder gateway keeps its pending provider until the directory fails', () => {
   const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
   const fn = source.match(/^function warmingGatewayIds\(\) \{[^]*?^\}/m)[0]
   const context = vm.createContext({
@@ -210,31 +212,11 @@ test('a Qoder gateway with no error and no roster is warming', () => {
     qoderGateways: new Map([['cn', { region: 'cn', source: 'qoder', gateway: { models: () => [] }, lastError: '' }]]),
     activeQoderRegions: () => ['cn'], QODER_PROVIDER_ID_BY_REGION: { cn: 'wtqpool-qoder-cn' },
   })
-  vm.runInContext(fn + '\nwarmingGatewayIds()', context)
+  vm.runInContext(fn, context)
   assert.deepEqual([...vm.runInContext('warmingGatewayIds()', context)], ['wtqpool-qoder-cn'],
     'a gateway whose directory read has neither answered nor failed still has a roster in flight')
-})
-
-/**
- * A Qoder gateway whose directory failed has nothing left to keep.
- *
- * The failure is a verdict, not a wait: the row it saved would otherwise stay
- * published for as long as the source stayed switched on, serving a model list
- * the account can no longer answer with.
- */
-test('a Qoder gateway whose directory read failed is not warming', () => {
-  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  const fn = source.match(/^function warmingGatewayIds\(\) \{[^]*?^\}/m)[0]
-  const context = vm.createContext({
-    runtimes: new Map(), gatewayStartFailures: new Map(), activeRegions: () => [], PROVIDER_ID_BY_REGION: {},
-    sourceStartFailures: new Map(), sourceKey: (s, r) => s + ':' + r,
-    traeGateways: new Map(), activeTraeRegions: () => [], TRAE_PROVIDER_ID_BY_REGION: {},
-    qoderGateways: new Map([['cn', { region: 'cn', source: 'qoder', gateway: { models: () => [] }, lastError: 'boom' }]]),
-    activeQoderRegions: () => ['cn'], QODER_PROVIDER_ID_BY_REGION: { cn: 'wtqpool-qoder-cn' },
-  })
-  vm.runInContext(fn + '\nwarmingGatewayIds()', context)
-  assert.deepEqual([...vm.runInContext('warmingGatewayIds()', context)], [],
-    'a directory read that failed is a verdict, so the row it saved must go')
+  context.qoderGateways.get('cn').lastError = 'boom'
+  assert.deepEqual([...vm.runInContext('warmingGatewayIds()', context)], [])
 })
 
 /**
@@ -485,7 +467,7 @@ test('WorkBuddy closes at a split terminal frame without treating content as a m
     cancel() { released = true },
   })
   const gateway = createWorkBuddyShim({ port: 0,
-    pool: { acquire: async () => ({ label: 'fixture', credential: {} }), list: () => [] }, catalog: { visible: () => [] },
+    pool: { acquire: async () => ({ label: 'fixture', credential: {} }), list: () => [] }, catalog: { visible: () => [], current: () => [] },
     client: { prepareChatBody: raw => raw, chatStream: async () => ({ ok: true, response: new Response(upstream) }) },
   })
   const abort = new AbortController()

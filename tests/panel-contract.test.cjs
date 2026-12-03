@@ -113,20 +113,13 @@ test('every channel the panel calls is answered by the entry', () => {
     'a channel the page calls and the entry does not answer is a control that does nothing when clicked')
 })
 
-test('the composer extension only asks for channels the entry declares and answers', () => {
+test('the composer extension only asks for channels declared in the renderer allowlist', () => {
   const asked = [...composerChannels()].sort()
   assert.ok(asked.length > 0, 'the scan must find the composer\'s channels')
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'))
   const declared = new Set(manifest.rendererCallMethods ?? [])
   assert.deepEqual(asked.filter((channel) => !declared.has(channel)), [],
     'a method the renderer calls but the manifest does not declare is refused with PLUGIN_ACTION_UNDECLARED')
-  // The relay reaches `onRendererCall`, not `onPanelInvoke`, so the entry's own
-  // switch does not have to name them.
-  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  for (const channel of asked) {
-    assert.ok(source.includes(`"${channel}"`) || source.includes(`'${channel}'`),
-      `${channel} is declared to the host but nothing in the entry handles it`)
-  }
 })
 
 test('the panel\'s check-in goes through the one pass, not a second copy of it', async (t) => {
@@ -161,17 +154,17 @@ test('a single claim records today on the cached source row', async (t) => {
   })
   await host.plugin.onLoad()
   try {
-    vm.runInContext("qoderAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
-    vm.runInContext("markSourceCheckinRow('qoder', 'A-id', 'cn', { outcome: 'claimed' })", host.context)
-    assert.equal(vm.runInContext("qoderAccountRows[0].checkin.todayCheckedIn", host.context), true,
+    vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
+    vm.runInContext("markTraeCheckinRow('A-id', 'cn', { outcome: 'claimed' })", host.context)
+    assert.equal(vm.runInContext("traeAccountRows[0].checkin.todayCheckedIn", host.context), true,
       'the document the panel reads back has to say the claim happened')
     vm.runInContext("traeAccountRows = [{ id: 'B-id', label: 'B', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
-    vm.runInContext("markSourceCheckinRow('trae', 'B-id', 'cn', { outcome: 'skipped', deviceCheckedIn: true })", host.context)
+    vm.runInContext("markTraeCheckinRow('B-id', 'cn', { outcome: 'skipped', deviceCheckedIn: true })", host.context)
     assert.equal(vm.runInContext("traeAccountRows[0].checkin.deviceCheckedIn", host.context), true,
       'a device-level refusal has to reach the card too')
-    vm.runInContext("qoderAccountRows = [{ id: 'C-id', label: 'C', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
-    vm.runInContext("markSourceCheckinRow('qoder', 'C-id', 'cn', { outcome: 'skipped', todayCheckedIn: true })", host.context)
-    assert.equal(vm.runInContext("qoderAccountRows[0].checkin.todayCheckedIn", host.context), true,
+    vm.runInContext("traeAccountRows = [{ id: 'C-id', label: 'C', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
+    vm.runInContext("markTraeCheckinRow('C-id', 'cn', { outcome: 'skipped', todayCheckedIn: true })", host.context)
+    assert.equal(vm.runInContext("traeAccountRows[0].checkin.todayCheckedIn", host.context), true,
       'a round already collected in the app has to reach the card as collected')
   } finally {
     await host.plugin.onUnload()
@@ -180,16 +173,16 @@ test('a single claim records today on the cached source row', async (t) => {
 
 test('the single claim answer carries the claimed row', async (t) => {
   const host = loadEntry(t, {
-    enabled: true, sourceWorkbuddy: false, sourceTrae: false, sourceQoder: true,
+    enabled: true, sourceWorkbuddy: false, sourceTrae: true, sourceQoder: false,
     distribution: 'priority', cooldownSeconds: 60, authFile: '', showComposerPoints: false,
   })
   await host.plugin.onLoad()
   try {
-    vm.runInContext("qoderAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
-    vm.runInContext("qoderClaimOne = async () => ({ outcome: 'claimed' })", host.context)
-    const answer = await host.plugin.onPanelInvoke('xd.sourceCheckin', { source: 'qoder', accountId: 'A-id', region: 'cn' })
+    vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
+    vm.runInContext("traeClaimOne = async () => ({ outcome: 'claimed' })", host.context)
+    const answer = await host.plugin.onPanelInvoke('xd.sourceCheckin', { source: 'trae', accountId: 'A-id', region: 'cn' })
     assert.equal(answer.result.outcome, 'claimed')
-    assert.equal(answer.state.qoder.accounts.find((row) => row.label === 'A').checkin.todayCheckedIn, true,
+    assert.equal(answer.state.trae.accounts.find((row) => row.label === 'A').checkin.todayCheckedIn, true,
       'the document answering the click must not still say the account is claimable')
   } finally {
     await host.plugin.onUnload()

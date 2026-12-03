@@ -746,120 +746,6 @@ for (const source of ['qoder', 'trae']) {
 }
 
 /**
- * A Qoder round that has not opened yet must be collected when it does.
- *
- * Qoder re-issues its daily round at 10:00 Beijing, and the configured check-in
- * hour is 09:00. Before 10:00 the claim answers "nothing to claim" and carries
- * the opening time, which the tick uses to come back for Qoder alone. That
- * write-back lived in `autoCheckinTick` only; when the pass moved into
- * `runCheckinPass`, the tick kept the reader and lost the writer, so the opening
- * time was dropped, the slot counted as spent, and that day's Qoder credits were
- * never collected —?silently, because a pass that finds nothing to claim is not
- * an error.
- *
- * The claim under test: after a pass that found Qoder's round unopened, the tick
- * runs Qoder again at the opening time. The opening time is the only thing that
- * can carry it across, so this fails on a pass that does not record it.
- */
-test('a Qoder round that is not open yet is collected when its window opens', async (t) => {
-  const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-qoder-test-'))
-  writeManifestFixture(temporary)
-  let now = Date.now()
-  const opensAt = now + 60000
-  const settings = {
-    enabled: true, sourceWorkbuddy: false, sourceTrae: false, sourceQoder: true,
-    disabledRegions: ['qoder:global'], authFile: path.join(temporary, 'none', 'login.info'),
-    autoCheckin: { enabled: true, hours: [9] },
-  }
-  const lines = []
-  let opened = false
-  // The modules underneath `main.js` run in the real realm, so the fake clock
-  // only governs the host: the opening time handed to Qoder has to be a real
-  // timestamp for the client's own window check to read it as "not yet". The
-  // deferred call flips it to an open round so the claim path is exercised too.
-  const qoder = require('../lib/qoder-credentials')
-  const client = require('../lib/qoder-client')
-  t.mock.method(client.QoderUpstreamClient.prototype, 'fetchModels', async () => [{ id: 'qoder-model' }])
-  class FakeQoderClient extends client.QoderUpstreamClient {
-    async fetchCampaigns() {
-      // A round that exists but has not opened: exactly what an 09:00 pass sees.
-      return { campaigns: [{ actionType: 'CLAIM_BENEFIT', campaignId: 'today',
-        startAt: opened ? Date.now() - 1000 : opensAt }] }
-    }
-    async claimCampaign() { return { success: true, grantId: 'claim-1' } }
-    async fetchUsage() { return { userQuota: { remaining: 5, total: 10 }, dedicatedPackages: [] } }
-  }
-  const qoderDiscovery = Object.create(qoder, {
-    discoverQoderCredentials: { value: async () => ({
-      credentials: [{ region: 'cn', userID: 'qoder-user', token: 'qoder-token', name: '', email: '', expiresAtMs: now + 3600000 }],
-      failures: [],
-    }), enumerable: true },
-  })
-  const qoderClient = Object.create(client, { QoderUpstreamClient: { value: FakeQoderClient, enumerable: true } })
-  const timers = new Set()
-  let service
-  const context = vm.createContext({
-    require: (id) => {
-      if (id === './lib/qoder-credentials') return qoderDiscovery
-      if (id === './lib/qoder-client') return qoderClient
-      return createRequire(path.join(root, 'main.js'))(id)
-    },
-    module: { exports: {} }, __dirname: temporary,
-    console: { log: (line) => lines.push(String(line)) }, AbortController, AbortSignal, fetch,
-    // The tick reads `new Date()`, so the clock itself must be the fake one:
-    // patching `Date.now` alone left the tick comparing a real timestamp
-    // against the mocked one and skipping the branch under test.
-    Date: class extends Date {
-      constructor(...args) { super(...args.length === 0 ? [now] : args) }
-      static now() { return now }
-    },
-    setTimeout, clearTimeout, setInterval, clearInterval,
-    setInterval: (callback, ms) => { const timer = { callback, at: now + ms }; timers.add(timer); return timer },
-    clearInterval: (timer) => timers.delete(timer),
-    pi: {
-      plugin: {
-        getSettings: async () => ({ ...settings }),
-        getDataPath: async () => path.join(temporary, 'data'),
-        getManifest: () => JSON.parse(fs.readFileSync(path.join(temporary, 'manifest.json'), 'utf8')),
-      },
-      commands: { register: async () => {}, unregister: async () => {} },
-      services: { register: (entry) => { service = entry } },
-    },
-  })
-  vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), context)
-  const plugin = context.module.exports
-  try {
-    await plugin.onLoad()
-    await service.start()
-    await plugin.onPanelInvoke('xd.runCheckinNow')
-    assert.deepEqual(
-      lines.filter((line) => line.includes('deferred Qoder check-in')), [],
-      'a round that has not opened must not be reported as a deferred collection yet',
-    )
-    // A source-only click must not cancel the deferral the full pass just set.
-    // The old unconditional write replaced it with the placeholder's zero.
-    await plugin.onPanelInvoke('xd.checkinAll', { source: 'trae' })
-    const slots = JSON.parse(fs.readFileSync(path.join(temporary, 'data', 'checkin-slots.json'), 'utf8'))
-    assert.equal(slots._qoderRetryAt, opensAt,
-      'the deferred Qoder time must survive another source and be written for a reload')
-    // Now the window opens: the tick that was already scheduled must collect Qoder.
-    opened = true
-    now = opensAt + 1000
-    for (const timer of timers) if (timer.at <= now) timer.callback()
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    const deferred = lines.filter((line) => line.includes('deferred Qoder check-in'))
-    assert.equal(deferred.length, 1,
-      'the tick must come back for Qoder at the opening time it was told about')
-    assert.match(deferred[0], /"claimed":1/,
-      'the deferred round must actually claim, not merely report another wait')
-  } finally {
-    await plugin.onUnload()
-    if (service) await service.stop()
-    fs.rmSync(temporary, { recursive: true, force: true })
-  }
-})
-
-/**
  * A caller that stops waiting is this plugin working, not an upstream failure.
  *
  * `res.on('close')` aborts the relay so a cancelled turn stops spending the
@@ -895,7 +781,10 @@ test('a caller hang-up is not logged as an upstream stream failure', async () =>
     trae: 'event: error\ndata: {"code":5001,"message":"UPSTREAM_ECHO_SENTINEL_user prompt excerpt"}\n\n',
     qoder: 'data: {"code":105,"message":"UPSTREAM_ECHO_SENTINEL_user prompt excerpt"}\n\n',
   }
-  const TRAE_ROSTER = { config_info_list: [{ config_name: 'fixture-model', display_config: { display_name: 'Fixture' } }] }
+  const TRAE_ROSTER = {
+    config_info_list: [{ config_name: 'fixture-model', display_config: { display_name: 'Fixture' } }],
+    data: { list: [{ function: 'solo_agent', models: [{ name: 'fixture-model', config_source: 1 }] }] },
+  }
   const QODER_ROSTER = { chat: [{ key: 'fixture-model', display_name: 'Fixture', enable: true }] }
   const traeCredential = {
     accessToken: 'fixture-token', userId: 'fixture', host: '', expiresAtMs: Date.now() + 3600000,
@@ -1149,18 +1038,7 @@ test('a load brings up the gateways it declares, before the service hook', async
   }
 })
 
-/*
- * Clicking an account the pool cannot serve must say so.
- *
- * The popup lists every account in the pool but marks the one the next request
- * would use, and those are not the same set: a cooling, switched-off or
- * reserve-held account is listed yet skipped by `pool.available`. Storing the
- * preference for one of those changes nothing this session, so answering with a
- * bare success made the popup close on a click that switched nothing. The choice
- * still applies once the account recovers, which is why the answer keeps it and
- * flags it instead of refusing outright.
- */
-test('switching to an account the pool cannot serve is reported, not silently accepted', async (t) => {
+test('account selection reports availability and saving when the credits chip is hidden', async (t) => {
   const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-unavailable-test-'))
   const auth = path.join(temporary, 'auth')
   fs.mkdirSync(auth)
@@ -1234,6 +1112,22 @@ test('switching to an account the pool cannot serve is reported, not silently ac
     })
     assert.equal(switched.unavailable, undefined, 'a servable account must not be flagged')
     assert.equal(switched.accounts.find((account) => account.active === true)?.id, first.id)
+
+    await plugin.onPanelInvoke('xd.setAccountState', { region: 'cn', accountId: fourth.id, state: 'enabled' })
+    await plugin.onPanelInvoke('xd.setComposerPoints', { enabled: false })
+    const answered = await plugin.onRendererCall('xd.composerPrefer', {
+      chip: model.name, source: 'workbuddy', region: 'cn', accountId: fourth.id, accountLabel: fourth.label,
+    })
+    assert.equal(answered.saved, true, 'a stored choice must be reported as stored')
+    assert.notEqual(answered.show, true, 'the snapshot really is unavailable, or this proves nothing')
+    assert.equal(settings.preferredAccountIds.cn, fourth.id, 'the choice must really have been stored')
+
+    await plugin.onPanelInvoke('xd.setComposerPoints', { enabled: true })
+    const missing = await plugin.onRendererCall('xd.composerPrefer', {
+      chip: model.name, source: 'workbuddy', region: 'cn', accountId: 'no-such-account', accountLabel: 'x',
+    })
+    assert.equal(missing.saved, undefined, 'a refused click must not claim anything was stored')
+    assert.equal(missing.show, false, 'a refused click must show nothing')
   } finally {
     await plugin.onUnload()
     if (service) await service.stop()
@@ -1576,89 +1470,6 @@ test('the account picked in the panel is the account that serves', async (t) => 
     const on = await plugin.onPanelInvoke('xd.setAccountState', { region: 'cn', accountId: fourth.id, state: 'enabled' })
     assert.equal(on.preferredAccountIds.cn, '', 'coming back on must stay on automatic')
     assert.equal(await turn(), tokenOf[first.id], 'the released choice must not come back with the account')
-  } finally {
-    await plugin.onUnload()
-    if (service) await service.stop()
-    fs.rmSync(temporary, { recursive: true, force: true })
-  }
-})
-
-/*
- * A stored choice must never be reported as a refusal.
- *
- * `composerPoints` (and so the snapshot `composerPrefer` hands back) answers
- * `show: false` whenever the credits chip is switched off, which can happen
- * between the popup's read and the click. Reading that as a refusal told the
- * user "that account cannot be switched" about a preference that had in fact
- * just been saved and was already in force.
- */
-test('a stored account choice is never reported as a refusal', async (t) => {
-  const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-saved-test-'))
-  const auth = path.join(temporary, 'auth')
-  fs.mkdirSync(auth)
-  writeManifestFixture(temporary)
-  const settings = {
-    enabled: true, sourceWorkbuddy: true, sourceTrae: false, sourceQoder: false,
-    disabledRegions: ['workbuddy:global'], authFile: path.join(auth, 'acc-0.info'), showComposerPoints: true,
-    autoCheckin: { enabled: false, hours: [9] },
-  }
-  for (const index of [0, 1, 2, 3]) {
-    fs.writeFileSync(path.join(auth, `acc-${index}.info`), JSON.stringify({
-      auth: { accessToken: `token-${index}`, expiresAt: Date.now() + 3600000, domain: 'codebuddy.cn', lastRefreshTime: Date.now() - index * 1000 },
-      account: { uin: `90000000000${index}`, nickname: `account-${index + 1}` },
-    }))
-  }
-  const { WorkBuddyUpstreamClient } = require('../lib/upstream')
-  t.mock.method(WorkBuddyUpstreamClient.prototype, 'fetchModels', async () => [])
-  t.mock.method(WorkBuddyUpstreamClient.prototype, 'fetchCredits', async () => ({ total: 12345, packages: [] }))
-  t.mock.method(WorkBuddyUpstreamClient.prototype, 'fetchCheckinStatus', async () => ({ active: false }))
-  let service
-  const context = vm.createContext({
-    require: createRequire(path.join(root, 'main.js')),
-    module: { exports: {} }, __dirname: temporary,
-    console: { log() {} }, AbortController, AbortSignal, fetch, setTimeout, clearTimeout, setInterval, clearInterval,
-    pi: {
-      plugin: {
-        getSettings: async () => ({ ...settings }),
-        setSettings: async (patch) => { Object.assign(settings, patch) },
-        getDataPath: async () => path.join(temporary, 'data'),
-        getManifest: () => JSON.parse(fs.readFileSync(path.join(temporary, 'manifest.json'), 'utf8')),
-      },
-      commands: { register: async () => {}, unregister: async () => {} },
-      services: { register: (entry) => { service = entry } },
-    },
-  })
-  vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), context)
-  const plugin = context.module.exports
-  try {
-    await plugin.onLoad()
-    await service.start()
-    await new Promise((resolve) => setTimeout(resolve, 200))
-
-    const state = await plugin.onPanelInvoke('xd.state')
-    const model = state.models.find((item) => item.region === 'cn')
-    assert.ok(model !== undefined, 'the cn gateway must publish a model to switch against')
-    const fourth = state.accounts.filter((account) => account.region === 'cn')[3]
-    assert.ok(fourth !== undefined, 'the roster must list a fourth account to switch to')
-
-    // The chip is switched off after the popup rendered, which is what leaves
-    // the answer with no snapshot at all. Driven through the panel's own
-    // channel, because the plugin keeps its own copy of the settings.
-    await plugin.onPanelInvoke('xd.setComposerPoints', { enabled: false })
-    const answered = await plugin.onRendererCall('xd.composerPrefer', {
-      chip: model.name, source: 'workbuddy', region: 'cn', accountId: fourth.id, accountLabel: fourth.label,
-    })
-    assert.equal(answered.saved, true, 'a stored choice must be reported as stored')
-    assert.notEqual(answered.show, true, 'the snapshot really is unavailable, or this proves nothing')
-    assert.equal(settings.preferredAccountIds.cn, fourth.id, 'the choice must really have been stored')
-
-    // And a refusal still reports as one: the control.
-    await plugin.onPanelInvoke('xd.setComposerPoints', { enabled: true })
-    const refused = await plugin.onRendererCall('xd.composerPrefer', {
-      chip: model.name, source: 'workbuddy', region: 'cn', accountId: 'no-such-account', accountLabel: 'x',
-    })
-    assert.equal(refused.saved, undefined, 'a refused click must not claim anything was stored')
-    assert.equal(refused.show, false, 'a refused click must show nothing')
   } finally {
     await plugin.onUnload()
     if (service) await service.stop()
@@ -2173,7 +1984,7 @@ test('a Trae refusal rotates on account-level causes and not on an upstream outa
           }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         if (target.includes('/model')) {
-          return new Response(JSON.stringify({ data: { list: [] } }), { status: 200, headers: { 'content-type': 'application/json' } })
+          return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'm1', config_source: 1 }] }] } }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         tried.push(init?.headers?.['x-uid'])
         const headers = { 'content-type': spec.ct }

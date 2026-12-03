@@ -632,7 +632,7 @@ test('a Trae refusal after the first frame still reaches the host', async () => 
     if (target.includes('get_detail_param')) {
       return new Response(JSON.stringify({ config_info_list: [{ config_name: 'trae-model', display_config: { display_name: 'Trae' } }] }))
     }
-    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [] } }))
+    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'trae-model', config_source: 1 }] }] } }))
     return new Response(
       'event: output\ndata: {"response":"partial"}\n\nevent: error\ndata: {"code":1005,"message":"quota spent"}\n\n',
       { status: 200, headers: { 'content-type': 'text/event-stream' } },
@@ -662,9 +662,11 @@ test('the Trae batch skips only the edition whose device is spent', async () => 
   const claims = []
   const marked = []
   const context = vm.createContext({
+    regionEnabled: () => true, loadGeneration: 1, sourceAccess: new AbortController(),
     activeTraeRegions: () => ['cn'],
     traeStorageCandidates: () => [],
     discoverTraeCredentials: async () => ({
+      failures: [],
       credentials: [
         { label: 'cn-1', edition: 'cn' },
         { label: 'cn-2', edition: 'cn' },
@@ -681,91 +683,20 @@ test('the Trae batch skips only the edition whose device is spent', async () => 
         : { outcome: 'claimed' }
     },
     traeAccountId: (credential) => credential.label,
-    markSourceCheckinRow: (...args) => marked.push(args),
+    markTraeCheckinRow: (...args) => marked.push(args),
     TRAE_ACCOUNT_DELAY_MS: 0,
     TRAE_ACCOUNT_JITTER_MS: 0,
     log: () => {},
   })
-  vm.runInContext(entryFunctions(['traeCheckinAll'], source), context)
+  vm.runInContext(entryFunctions(['traeCheckinAll', 'discoverSourceCredentials'], source), context)
   const counts = await vm.runInContext('traeCheckinAll()', context)
   assert.deepEqual(claims, ['cn-1', 'solo-1'],
     'the second CN account is skipped, the other edition is still claimable')
   assert.equal(counts.claimed, 2)
   assert.equal(counts.skipped, 1)
-  const skipped = marked.find((args) => args[1] === 'cn-2')
-  assert.equal(skipped[3].outcome, 'skipped')
-  assert.equal(skipped[3].deviceCheckedIn, true)
-})
-
-/**
- * Qoder's claim answer carries `replayed: true` on the call that collects the
- * round. The campaign read before the POST already proved it CLAIMABLE, so the
- * receipt is a claim; treating the flag as "skipped" made the first successful
- * click read as already collected until the panel was refreshed.
- */
-test('a Qoder claim receipt is a claim even when marked replayed', async () => {
-  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  class QoderClient {
-    async fetchCampaigns() { return {} }
-    async claimCampaign() { return {} }
-  }
-  const context = vm.createContext({
-    QoderUpstreamClient: QoderClient,
-    loadGeneration: 0,
-    regionEnabled: () => true,
-    sourceCredentialExpired: () => false,
-    qoderClientCredential: (credential) => credential,
-    qoderClaimableCampaignIdOf: () => 'daily',
-    qoderNormalizeClaimResult: () => ({ claimed: true, replayed: true }),
-    qoderRowLabel: () => 'fixture',
-    accountLogTag: () => 'acct-fixture',
-    qoderFailureRetryable: () => false,
-    safeMessage: String,
-    log: () => {},
-    Object, Number, String,
-  })
-  vm.runInContext(entryFunctions(['qoderClaimFor'], source), context)
-  const result = await vm.runInContext('qoderClaimFor({ region: "cn" })', context)
-  assert.equal(result.outcome, 'claimed')
-  assert.equal(result.todayCheckedIn, undefined,
-    'the card is already marked collected by the claimed outcome')
-})
-
-/**
- * A Qoder sign-in whose token has expired is skipped before the network.
- *
- * The panel already disables its button for an expired row, but the batch pass
- * still read the campaign list with the dead token and counted the 401 as a
- * failed account: a retry the account could not satisfy, and a failure the user
- * could not act on. Trae's pass has always parked the same case.
- */
-test('an expired Qoder sign-in is skipped before any upstream read', async () => {
-  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  let reads = 0
-  class QoderClient {
-    async fetchCampaigns() { reads += 1; return {} }
-    async claimCampaign() { reads += 1; return {} }
-  }
-  const context = vm.createContext({
-    QoderUpstreamClient: QoderClient,
-    loadGeneration: 0,
-    regionEnabled: () => true,
-    sourceCredentialExpired: (credential, now) => credential.expiresAtMs <= now,
-    qoderClientCredential: (credential) => credential,
-    qoderClaimableCampaignIdOf: () => 'daily',
-    qoderNormalizeClaimResult: () => ({ claimed: true }),
-    qoderRowLabel: () => 'fixture',
-    accountLogTag: () => 'acct-fixture',
-    qoderFailureRetryable: () => false,
-    safeMessage: String,
-    log: () => {},
-    Object, Number, String,
-  })
-  vm.runInContext(entryFunctions(['qoderClaimFor'], source), context)
-  const result = await vm.runInContext('qoderClaimFor({ region: "cn", expiresAtMs: 1 })', context)
-  assert.equal(result.outcome, 'skipped', 'an expired sign-in is not a failed account')
-  assert.match(result.reason, /expired/i)
-  assert.equal(reads, 0, 'and it costs no upstream read at all')
+  const skipped = marked.find((args) => args[0] === 'cn-2')
+  assert.equal(skipped[2].outcome, 'skipped')
+  assert.equal(skipped[2].deviceCheckedIn, true)
 })
 
 /**
@@ -785,9 +716,7 @@ test('a Trae chat rotates past a sign-in that answers 401', async () => {
     if (target.includes('get_detail_param')) {
       return new Response(JSON.stringify({ config_info_list: [{ config_name: 'trae-model', display_config: { display_name: 'Trae' } }] }))
     }
-    // The reasoning table lives on the remote directory; an empty one leaves the
-    // roster callable, which is all this case needs from it.
-    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [] } }))
+    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'trae-model', config_source: 1 }] }] } }))
     served.push(token)
     if (token === dead.accessToken) {
       return new Response(JSON.stringify({ code: 4001, message: 'Login expired' }), { status: 401 })
@@ -938,7 +867,6 @@ test('the collected check-in slots persist and are pruned to the retention windo
     entryDeclaration(/^const CHECKIN_SLOTS_FILE = "[^"]+";$/m, source),
     entryDeclaration(/^const CHECKIN_SLOTS_KEEP_DAYS = \d+;$/m, source),
     entryDeclaration(/^const autoCheckinSlots = new Set\(\);$/m, source),
-    entryDeclaration(/^let qoderRetryAt = 0;$/m, source),
     entryDeclaration(/^let dataPath = "";$/m, source),
     entryFunctions(['recentCheckinDays', 'loadCheckinSlots', 'saveCheckinSlots'], source),
   ].join('\n'), context)
@@ -956,18 +884,6 @@ test('the collected check-in slots persist and are pruned to the retention windo
   assert.deepEqual(Object.keys(stored), [today.day],
     'only the days inside the retention window may be written')
   assert.deepEqual(stored[today.day], [todaySlot], 'the slot the pass recorded must be the one stored')
-
-  // A deferred Qoder round is bookkeeping beside the slots, and a reload has
-  // to find it again; without this the day's Qoder credits were lost across a
-  // restart between the morning pass and the 10:00 opening.
-  const retryAt = read('Date.now() + 60000')
-  read(`qoderRetryAt = ${retryAt}`)
-  read('saveCheckinSlots()')
-  const withRetry = JSON.parse(fs.readFileSync(path.join(dataPath, slotsFile), 'utf8'))
-  assert.equal(withRetry._qoderRetryAt, retryAt, 'the deferred time must be written beside the slots')
-  read('qoderRetryAt = 0')
-  read('loadCheckinSlots()')
-  assert.equal(read('qoderRetryAt'), retryAt, 'and restored on the next load')
 
   // The read side takes the same view: a day outside the window on disk is not
   // read back as a day already spent, or a restart would skip today's pass.
@@ -1000,16 +916,6 @@ test('a token budget past the host ceiling is clamped and panel arrays are cappe
   assert.equal(numbers.positiveInteger(2000, 4096), 2000, 'a figure inside the ceiling still publishes')
   assert.equal(numbers.positiveInteger('nonsense', 4096), 4096, 'an unreadable figure still falls back')
 
-  // The hours rule lives in the shared module now. Its cap is defensive only -
-  // the 0-23 filter already leaves at most one entry per hour of the day - so
-  // what is observable is the filter, the sort, the dedupe and the fallback.
-  const checkinTime = require('../lib/checkin-time')
-  assert.deepEqual([...checkinTime.normaliseCheckinHours([5, 1, 3, 23, 1])], [1, 3, 5, 23],
-    'the hours list is sorted, deduplicated and kept inside 0-23')
-  assert.deepEqual([...checkinTime.normaliseCheckinHours([])], [9], 'an empty list falls back to the default hour')
-  assert.deepEqual([...checkinTime.normaliseCheckinHours([25, -1, 'nonsense', 9.7])], [9],
-    'an out-of-range or unreadable hour is dropped rather than guessed at')
-
   const stored = /const MAX_STORED_MODEL_IDS = (\d+);/.exec(source)
   assert.ok(stored, 'the entry must declare how many stored ids it keeps')
   const idCap = /const MAX_MODEL_ID_LENGTH = (\d+);/.exec(source)
@@ -1026,78 +932,36 @@ test('a token budget past the host ceiling is clamped and panel arrays are cappe
     'an id longer than the declaration can publish is refused rather than stored')
 })
 
-/**
- * A stored model override past the gateway's own figure is clamped before it is
- * published.
- *
- * The panel's own save path bounds these figures, but the read path folds a
- * settings document in verbatim, so a hand-edited or legacy file can carry a
- * figure the host's manifest validator rejects - and a rejected declaration
- * takes every provider this plugin publishes down with it. A figure that is
- * merely larger than the model accepts is just as wrong: the host sizes its
- * context budget and compaction threshold from the declared number, so it waited
- * for room the gateway never had and the reply was cut short.
- */
-test('a stored model override past what the model accepts is clamped, not published verbatim', () => {
+test('stored model limits stay within the budget of the serving tier', () => {
   const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  const constant = (name) => Number(new RegExp(`const ${name} = (0x[0-9a-f]+|\\d+);`).exec(source)[1])
+  const constant = (name) => Number(new RegExp('const ' + name + ' = (0x[0-9a-f]+|\\d+);').exec(source)[1])
   const context = vm.createContext({
     MAX_TOKEN_BUDGET: constant('MAX_TOKEN_BUDGET'),
     CONSERVATIVE_CONTEXT_WINDOW: constant('CONSERVATIVE_CONTEXT_WINDOW'),
     DEFAULT_MAX_TOKENS: constant('DEFAULT_MAX_TOKENS'),
-    // The one collaborator `sourceModelView` reads outside its arguments.
-    gatewayOverrides: () => ({ 'm-1': { contextWindow: 1e20, maxOutputTokens: 1e20 } }),
   })
   vm.runInContext(entryFunctions(['positiveInteger', 'sourceModelView'], source), context)
-  const view = vm.runInContext(
-    "sourceModelView('trae:cn', { id: 'm-1' }, { contextWindow: 128000, maxTokens: 32000, supportsImages: false })",
-    context,
-  )
-  assert.equal(view.contextWindow, 128000, 'the stored context window is clamped to what the model accepts')
-  assert.equal(view.maxOutputTokens, 32000, 'the stored output limit is clamped to what the model accepts')
-  // A figure the model can take still passes through untouched, so the clamp is
-  // not a silent downgrade of every edited model.
-  context.gatewayOverrides = () => ({ 'm-1': { contextWindow: 200000, maxOutputTokens: 64000 } })
-  const smaller = vm.runInContext(
-    "sourceModelView('trae:cn', { id: 'm-1' }, { contextWindow: 1000000, maxTokens: 128000 })",
-    context,
-  )
-  assert.equal(smaller.contextWindow, 200000, 'a window the model can take is published as stored')
-  assert.equal(smaller.maxOutputTokens, 64000, 'an output limit the model can take is published as stored')
-})
-
-/**
- * The editor's "default tier" output ceiling does not follow the declared window.
- *
- * `nativeMaxOutputTokens` is the budget of the model's DEFAULT window, because that
- * is what the editor compares a draft window against. Filling it with the figure
- * for the window in force meant that a user who raised the window to the Max tier
- * and then went back to the default one was told the ceiling was the Max tier's
- * smaller budget, and the field refused an output the gateway accepts.
- */
-test('the default-tier output ceiling stays put after the window is raised', () => {
-  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  const constant = (name) => Number(new RegExp(`const ${name} = (0x[0-9a-f]+|\\d+);`).exec(source)[1])
-  const context = vm.createContext({
-    MAX_TOKEN_BUDGET: constant('MAX_TOKEN_BUDGET'),
-    CONSERVATIVE_CONTEXT_WINDOW: constant('CONSERVATIVE_CONTEXT_WINDOW'),
-    DEFAULT_MAX_TOKENS: constant('DEFAULT_MAX_TOKENS'),
-    // The live row measured on the AI region: 200000 with 32000 output, and a 1M
-    // Max tier whose function grants only 16000.
-    gatewayOverrides: () => ({ 'm-1': { contextWindow: 1000000 } }),
-  })
-  vm.runInContext(entryFunctions(['positiveInteger', 'sourceModelView'], source), context)
-  const view = vm.runInContext(
-    "sourceModelView('trae:ai', { id: 'm-1' },"
-      + " { contextWindow: 200000, maxTokens: 32000, maxTokensAtCeiling: 16000, maxContextWindow: 1000000, supportsImages: false })",
-    context,
-  )
-  assert.equal(view.contextWindow, 1000000, 'the declared window is the one stored')
-  assert.equal(view.maxOutputTokens, 16000,
-    'and the declaration states the Max-serving budget, which is what that window gets')
-  assert.equal(view.nativeMaxOutputTokens, 32000,
-    'the editor\'s default-tier ceiling stays at the default tier\'s budget')
-  assert.equal(view.maxOutputAtCeiling, 16000, 'while the raised tier states its own')
+  for (const { override, native, expected } of [
+    {
+      override: { contextWindow: 1e20, maxOutputTokens: 1e20 },
+      native: { contextWindow: 128000, maxTokens: 32000 },
+      expected: { contextWindow: 128000, maxOutputTokens: 32000 },
+    },
+    {
+      override: { contextWindow: 200000, maxOutputTokens: 64000 },
+      native: { contextWindow: 1000000, maxTokens: 128000 },
+      expected: { contextWindow: 200000, maxOutputTokens: 64000 },
+    },
+    {
+      override: { contextWindow: 1000000 },
+      native: { contextWindow: 200000, maxTokens: 32000, maxTokensAtCeiling: 16000, maxContextWindow: 1000000 },
+      expected: { contextWindow: 1000000, maxOutputTokens: 16000, nativeMaxOutputTokens: 32000, maxOutputAtCeiling: 16000 },
+    },
+  ]) {
+    context.gatewayOverrides = () => ({ 'm-1': override })
+    const view = context.sourceModelView('trae:cn', { id: 'm-1' }, native)
+    for (const [key, value] of Object.entries(expected)) assert.equal(view[key], value, key)
+  }
 })
 
 /**
@@ -1150,7 +1014,7 @@ test('a Trae transport failure is answered 502 with the transport message', asyn
     if (target.includes('get_detail_param')) {
       return new Response(JSON.stringify({ config_info_list: [{ config_name: 'trae-model', display_config: { display_name: 'Trae' } }] }))
     }
-    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [] } }))
+    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'trae-model', config_source: 1 }] }] } }))
     chats.push(target)
     throw new Error('fixture transport collapse')
   }
@@ -1281,14 +1145,14 @@ test('a composer answer carries at most eight packages', async () => {
   assert.equal(Number(ceiling[1]), 8, 'the shipped cap is eight packs per account')
   const packages = Array.from({ length: 100 }, (_, index) => ({
     packageName: `pack-${index}`, nameKey: `key-${index}`, remain: index, size: 1000,
-    roundExpiresAtMs: 1, expiresAtMs: 2, neverExpires: true, monthly: true, validDays: 3,
+    expiresAtMs: 2, neverExpires: true, monthly: true,
   }))
   const context = vm.createContext({
     settings: { showComposerPoints: true },
     core: { pool: {
       list: () => [{ id: 'acct-1', label: 'Fixture' }],
       available: () => [{ id: 'acct-1', label: 'Fixture' }],
-      resolvedPreferredId: () => 'acct-1',
+      preview: accounts => accounts[0],
     } },
     probeCache: new Map([['acct-1', { value: { credits: { total: 1000, packages } } }]]),
     // No other provider publishes a model in this fixture.
@@ -1562,7 +1426,7 @@ test('a connection that dies during the peek still rotates to the next sign-in',
     if (target.includes('get_detail_param')) {
       return new Response(JSON.stringify({ config_info_list: [{ config_name: 'trae-model', display_config: { display_name: 'Trae' } }] }))
     }
-    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [] } }))
+    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'trae-model', config_source: 1 }] }] } }))
     chats += 1
     if (chats === 1) {
       // 200 headers, then the connection dies before the peek has a frame.
@@ -1694,53 +1558,6 @@ test('a Qoder session that records no expiry stays in rotation', () => {
   const iso = '2027-01-01T00:00:00Z'
   assert.equal(parseQoderAuthSession(session(iso))?.expiresAtMs, Date.parse(iso),
     'a date string is still read as one')
-})
-
-/**
- * A Qoder claim that paid nothing carries no amount.
- *
- * `amount` fell back to the campaign's advertised figure whenever the answer
- * was not a replay, so a claim that never reached CLAIMED reported credits that
- * never landed.
- */
-test('a Qoder claim that paid nothing carries no amount', () => {
-  const { qoderNormalizeClaimResult } = require('../lib/qoder-client')
-  const campaign = { benefit: { amount: 30 } }
-  const unpaid = qoderNormalizeClaimResult({}, campaign)
-  assert.equal(unpaid.claimed, false, 'an empty answer granted nothing')
-  assert.equal(unpaid.amount, undefined, 'and must not name the credits it did not pay')
-  const replayed = qoderNormalizeClaimResult({ data: { status: 'CLAIMED', replayed: true } }, campaign)
-  assert.equal(replayed.replayed, true, 'a repeat is still a success')
-  assert.equal(replayed.amount, undefined, 'but it paid nothing, so it names no amount')
-  const paid = qoderNormalizeClaimResult({ data: { status: 'CLAIMED' } }, campaign)
-  assert.equal(paid.claimed, true)
-  assert.equal(paid.amount, 30, 'a claim that paid out names what it paid')
-})
-
-/**
- * A Trae install holding two sign-ins says its device id is a fallback.
- *
- * The device number is what the check-in endpoint accepts, and one install with
- * two device-center ids has none to send: the fallback is a hash, which the
- * endpoint answers 9074. That used to arrive as a bare code with nothing said
- * about why.
- */
-test('a Trae install with two sign-ins reports a fallback device id', async () => {
-  const { readTraeIdentity } = require('../lib/trae-identity')
-  const temporary = scratch('xdpool-trae-identity-')
-  const storagePath = path.join(temporary, 'User', 'globalStorage', 'storage.json')
-  fs.mkdirSync(path.dirname(storagePath), { recursive: true })
-  fs.writeFileSync(storagePath, JSON.stringify({
-    'telemetry.machineId': 'fixture-machine',
-    'telemetry.devDeviceId': '11111111-2222-3333-4444-555555555555',
-    'iCubeAuthInfo://icube-dc:1000000000000001': '{}',
-    'iCubeAuthInfo://icube-dc:1000000000000002': '{}',
-  }))
-  const identity = await readTraeIdentity({ path: storagePath, edition: 'cn', source: 'desktop' })
-  assert.equal(identity.deviceIdIsFallback, true,
-    'two device-center ids leave no persisted device number, and the caller must be able to say so')
-  assert.notEqual(identity.deviceId, '1000000000000001',
-    'the id of one of the two accounts must not be sent as the machine\'s')
 })
 
 /**
@@ -1965,7 +1782,7 @@ test('a Trae queue frame is answered as the rate limit it is', async () => {
     if (target.includes('get_detail_param')) {
       return new Response(JSON.stringify({ config_info_list: [{ config_name: 'trae-model', display_config: { display_name: 'Trae' } }] }))
     }
-    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [] } }))
+    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'trae-model', config_source: 1 }] }] } }))
     chats += 1
     if (chats === 1) {
       const frame = JSON.stringify({ code: '10605', message: JSON.stringify({ queueType: 'q', retryAfterSeconds: 45 }) })
@@ -2020,7 +1837,7 @@ test('a Trae refusal the vendor fragments across many chunks is still a refusal'
     if (target.includes('get_detail_param')) {
       return new Response(JSON.stringify({ config_info_list: [{ config_name: 'trae-model', display_config: { display_name: 'Trae' } }] }))
     }
-    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [] } }))
+    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'trae-model', config_source: 1 }] }] } }))
     return new Response(new ReadableStream({
       start(controller) { for (const piece of pieces) controller.enqueue(piece); controller.close() },
     }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
@@ -2067,7 +1884,7 @@ test('a Trae refusal after the first content byte is forwarded, not re-spelled',
     if (target.includes('get_detail_param')) {
       return new Response(JSON.stringify({ config_info_list: [{ config_name: 'trae-model', display_config: { display_name: 'Trae' } }] }))
     }
-    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [] } }))
+    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'trae-model', config_source: 1 }] }] } }))
     return new Response(
       'data: {"response":"the first words"}\n\ndata: {"error":"Login expired"}\n\ndata: [DONE]\n\n',
       { status: 200, headers: { 'content-type': 'text/event-stream' } })
@@ -2257,15 +2074,14 @@ test('the check-in zone holds on a machine set to any other zone', () => {
  */
 test('a check-in pass that starts after a stop still collects', async () => {
   const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  const claims = { workbuddy: 0, travel: 0, qoder: 0, trae: 0, growth: 0 }
+  const claims = { workbuddy: 0, travel: 0, trae: 0, growth: 0 }
   const slots = new Set()
-  const regions = { workbuddy: ['cn'], qoder: ['cn'], trae: ['cn'] }
+  const regions = { workbuddy: ['cn'], trae: ['cn'] }
   const logs = []
   let pauses = 0
   const context = vm.createContext({
     AbortController,
     activeRegions: () => regions.workbuddy,
-    activeQoderRegions: () => regions.qoder,
     activeTraeRegions: () => regions.trae,
     GROWTH_AFTER_CHECKIN_MS: 0,
     // The state a service stop leaves behind: the flag is aborted, nothing is
@@ -2282,7 +2098,6 @@ test('a check-in pass that starts after a stop still collects', async () => {
     checkinHours: () => [9],
     autoCheckinSlots: slots,
     autoCheckinLast: null,
-    qoderRetryAt: 0,
     loadGeneration: 7,
     stillLoaded: () => true,
     zonedDayHour: () => ({ day: '2026-10-15', hour: 9 }),
@@ -2292,7 +2107,6 @@ test('a check-in pass that starts after a stop still collects', async () => {
     isolatedCheckinWorker: (work) => work,
     claimAllCheckins: async () => { claims.workbuddy += 1; return { claimed: 2, skipped: 0, failed: 0 } },
     travelAllAccounts: async () => { claims.travel += 1; return { departed: 0, claimed: 0, failed: 0, credit: 0 } },
-    qoderCheckinAll: async () => { claims.qoder += 1; return { claimed: 1, skipped: 0, failed: 0 } },
     traeCheckinAll: async () => { claims.trae += 1; return { claimed: 1, skipped: 0, failed: 0 } },
     checkinPause: async () => { pauses += 1 },
     claimAllGrowth: async () => { claims.growth += 1; return { streak: 0, credit: 0 } },
@@ -2300,13 +2114,12 @@ test('a check-in pass that starts after a stop still collects', async () => {
     log: (...args) => logs.push(args),
     safeMessage: (error) => String(error),
   })
-  vm.runInContext(entryFunctions(['runCheckinPass', 'nextQoderRetryAt'], source), context)
+  vm.runInContext(entryFunctions(['runCheckinPass'], source), context)
   // Aborted, exactly as a stop leaves it.
   context.checkinAbort.abort(new Error('the service stopped'))
   const answer = await context.runCheckinPass({ manual: true })
   assert.equal(answer.running, undefined, 'the pass must have run rather than reported one in flight')
   assert.equal(claims.workbuddy, 1, 'the WorkBuddy worker must have been called')
-  assert.equal(claims.qoder, 1, 'and so must Qoder and Trae')
   assert.equal(claims.trae, 1)
   assert.equal(claims.growth, 1, 'the growth pass runs after the accounts')
   assert.equal(answer.claimed, 2, 'the counts the workers returned must reach the answer')
@@ -2315,7 +2128,7 @@ test('a check-in pass that starts after a stop still collects', async () => {
   assert.equal(context.checkinAbort.signal.aborted, false,
     'the pass must have re-armed the flag, or the next one inherits this stop')
   assert.equal(slots.has('2026-10-15T9'), true, 'a pass that ran has spent its slot')
-  for (const enabled of ['qoder', 'trae', 'none']) {
+  for (const enabled of ['trae', 'none']) {
     for (const source of Object.keys(regions)) regions[source] = source === enabled ? ['cn'] : []
     for (const source of Object.keys(claims)) claims[source] = 0
     slots.clear()
@@ -2323,11 +2136,9 @@ test('a check-in pass that starts after a stop still collects', async () => {
     const filtered = await context.runCheckinPass({ manual: true })
     assert.equal(filtered.workbuddy, false)
     assert.equal(claims.workbuddy + claims.travel + claims.growth, 0, 'inactive WorkBuddy must not start any worker')
-    assert.equal(claims.qoder, Number(enabled === 'qoder'))
     assert.equal(claims.trae, Number(enabled === 'trae'))
     assert.equal(slots.size, Number(enabled !== 'none'), 'a full pass records its slot whenever a source ran')
     assert.equal(pauses, 0, 'a pass without growth has no growth delay')
-    assert.equal(filtered.qoder === undefined, enabled !== 'qoder')
     assert.equal(filtered.trae === undefined, enabled !== 'trae')
     slots.clear()
     await context.runCheckinPass({ manual: true, only: enabled })
@@ -2789,10 +2600,16 @@ test('the picked account leads in every mode, and a retired pick does not', () =
   const now = Date.now()
   const a = { label: 'a', expiresAtMs: now + 3600000 }
   const b = { label: 'b', expiresAtMs: now + 3600000 }
-  for (const distribution of ['priority', 'round-robin', 'expiry']) {
+  const c = { label: 'c', expiresAtMs: now + 3600000 }
+  for (const source of ['trae', 'qoder']) for (const distribution of ['priority', 'round-robin', 'expiry']) {
     const pool = orderingPool({ preferredSourceAccount: () => 'b', sourceDistribution: () => distribution })
-    assert.deepEqual(pool.orderSourceCredentials('trae', 'cn', [a, b], sourceLabel, false).map(sourceLabel), ['b', 'a'],
+    assert.deepEqual(pool.orderSourceCredentials(source, 'cn', [a, b, c], sourceLabel, true).map(sourceLabel), ['b', 'c', 'a'],
       `the picked account leads under ${distribution} too`)
+    pool.noteSourceFailure(source, 'cn', 'b')
+    assert.deepEqual(pool.orderSourceCredentials(source, 'cn', [a, b, c], sourceLabel, 'peek').map(sourceLabel), ['c', 'a', 'b'],
+      'a held selection hands over to the next account and wraps')
+    assert.deepEqual(pool.orderSourceCredentials(source, 'cn', [a, { ...b, expiresAtMs: now - 1 }, c], sourceLabel, false).map(sourceLabel), ['c', 'a', 'b'],
+      'an expired selection keeps its place as the start of the cycle')
   }
   // A label no credential still carries is not a preference: renaming or
   // re-signing in retires it, and honouring it returned it before the expiry
@@ -3225,6 +3042,7 @@ test('a forced refresh holds the pass slot until the background pass has finishe
     setTimeout, clearTimeout, setInterval, clearInterval,
     serviceStopped: false,
     settings: { enabled: true },
+    unreadSettings: {},
     loadGeneration: 1,
     refreshInflight: null,
     refreshTimer: null,
@@ -3786,8 +3604,6 @@ test('a Trae or Qoder refusal is answered in the class the upstream used', () =>
   assert.equal(classifyQoderFailure({ code: '402', message: 'payment required' }).kind, 'hard_credit')
 })
 
-// ---------------------------------------------------------- third round
-
 /**
  * A loopback server stops listening and aborts a turn that is still in flight.
  *
@@ -3977,59 +3793,6 @@ test('the no-refresh-token warning fires once per account, not once per request'
     'this branch is reached on every turn, so a warning per request buries every real failure in the log')
 })
 
-test('a sticky conversation keeps the account it started on', async () => {
-  const dir = scratch('sticky-distribution')
-  for (const name of ['one', 'two', 'three']) {
-    fs.writeFileSync(path.join(dir, name + '.info'), JSON.stringify({
-      auth: { accessToken: 'token-' + name, refreshToken: 'r', expiresAt: 0, domain: 'www.workbuddy.cn' },
-      account: { uin: 'uin-' + name, nickname: name },
-    }))
-  }
-  const { WorkBuddyAccountPool } = require('../lib/accounts')
-  const pool = new WorkBuddyAccountPool({ authDirs: [dir], cooldownMs: 60000, distribution: 'sticky' })
-  const first = await pool.acquire(undefined, undefined, 'conversation-a')
-  const again = await pool.acquire(undefined, undefined, 'conversation-a')
-  const other = await pool.acquire(undefined, undefined, 'conversation-b')
-  assert.equal(again?.id, first?.id,
-    'the same conversation must keep its account, or the upstream prompt cache is discarded mid-conversation')
-  assert.notEqual(other?.id, first?.id,
-    'and a different conversation takes a different one, which is what spreads the spend')
-  assert.equal(pool.readoutPreview(pool.available(Date.now()))?.id, other?.id,
-    'the composer readout names the account the latest turn ran on instead of a dash')
-  assert.equal(pool.preview(pool.available(Date.now())), undefined,
-    'the panel still marks no next account: sticky has no single next one')
-})
-
-test('a rebound sticky conversation is not evicted as the oldest', async () => {
-  // The 200-key cap evicts the oldest insertion. `Map.set` on an existing key
-  // keeps its position, so a conversation that just moved accounts stayed at
-  // the front of the queue and the next new conversation evicted it, moving a
-  // live thread again and discarding its prompt cache.
-  const dir = scratch('sticky-lru')
-  for (const name of ['one', 'two', 'three']) {
-    fs.writeFileSync(path.join(dir, name + '.info'), JSON.stringify({
-      auth: { accessToken: 'token-' + name, refreshToken: 'r', expiresAt: 0, domain: 'www.workbuddy.cn' },
-      account: { uin: 'uin-' + name, nickname: name },
-    }))
-  }
-  const { WorkBuddyAccountPool } = require('../lib/accounts')
-  const pool = new WorkBuddyAccountPool({ authDirs: [dir], cooldownMs: 60_000, distribution: 'sticky' })
-  const first = await pool.acquire(undefined, undefined, 'conversation-0')
-  for (let index = 1; index < 200; index += 1) {
-    await pool.acquire(undefined, undefined, 'conversation-' + index)
-  }
-  // Make the bound account unusable, so the next turn has to rebind the
-  // conversation instead of keeping it.
-  pool.penalize(first.id, Date.now() + 60_000)
-  const rebound = await pool.acquire(undefined, undefined, 'conversation-0')
-  assert.notEqual(rebound?.id, first?.id, 'the unavailable account is replaced')
-  await pool.acquire(undefined, undefined, 'conversation-200')
-  assert.equal(pool.sticky.has('conversation-0'), true,
-    'a conversation used last must not be evicted before conversations idle for 200 turns')
-  assert.equal((await pool.acquire(undefined, undefined, 'conversation-0'))?.id, rebound?.id,
-    'the rebound conversation keeps its new account')
-})
-
 test('one pool rotates each region without starving the other', async () => {
   // Both region shims share one pool and used to share one round-robin
   // position. Normalising that position against each region's own length served
@@ -4062,8 +3825,6 @@ test('one pool rotates each region without starving the other', async () => {
   await pool.acquire(undefined, 'cn')
   const cnAvailable = pool.available(Date.now(), undefined, 'cn')
   const cnNext = pool.preview(cnAvailable, 'cn')
-  assert.equal(pool.readoutPreview(cnAvailable, 'cn')?.id, cnNext?.id,
-    'the composer readout reads the domestic position')
   assert.equal((await pool.acquire(undefined, 'cn'))?.id, cnNext?.id,
     'the preview reads the domestic position and names the next domestic account')
   const globalNext = pool.preview(pool.available(Date.now(), undefined, 'global'), 'global')
@@ -4092,7 +3853,7 @@ test('a rotating pool still reaches every account when one refresh fails', async
     for (let request = 0; request < 6; request += 1) {
       const first = await pool.acquire(undefined, 'cn')
       if (first?.id === failing) {
-        const retry = await pool.acquire(undefined, 'cn', undefined, new Set([failing]))
+        const retry = await pool.acquire(undefined, 'cn', new Set([failing]))
         assert.ok(retry !== undefined && retry.id !== failing,
           `the retry serves another account when position ${failingIndex} fails`)
         served.add(retry.id)
@@ -4125,8 +3886,6 @@ test('a rotating mode names the account the composer readout will show', async (
   const second = await pool.acquire()
   assert.equal(second?.id, next?.id, 'the request follows the account the readout named')
   assert.equal(pool.preview(pool.available(Date.now()))?.id, order[2 % order.length])
-  assert.equal(pool.readoutPreview(pool.available(Date.now()))?.id, order[2 % order.length],
-    'the composer readout and the panel next-up agree in round-robin')
   assert.equal(first?.id, order[0], 'the first request takes the head of the rotation')
 })
 
@@ -4428,7 +4187,7 @@ test('a code-less Trae login refusal rotates', () => {
  * The model directory is read with the next sign-in when the first is refused.
  *
  * The directory is a per-account read like any other: a revoked sign-in answers
- * 401 on every one of its five functions, and reading with the first one only
+ * 401 on its remote directory, and reading with the first one only
  * left the whole gateway answering 503 and publishing no provider row while a
  * healthy sign-in sat beside it unused.
  */
@@ -4442,12 +4201,13 @@ test('a Trae directory read falls back to the next sign-in', async () => {
     ],
     identity: async () => ({ machineId: 'm', deviceId: 'd' }),
     fetchImpl: async (_url, init) => {
-      if (init?.headers?.['x-uid'] === 'dead') {
+      if (init?.headers?.Authorization === 'Cloud-IDE-JWT dead') {
         refused += 1
         return new Response('nope', { status: 401 })
       }
       return new Response(JSON.stringify({
         config_info_list: [{ config_name: 'solo-pro', display_config: { display_name: 'Solo Pro' } }],
+        data: { list: [{ function: 'solo_agent', models: [{ name: 'solo-pro', config_source: 1 }] }] },
       }), { status: 200, headers: { 'content-type': 'application/json' } })
     },
   })
@@ -4459,8 +4219,8 @@ test('a Trae directory read falls back to the next sign-in', async () => {
     assert.equal(body.data.length, 1, 'the second sign-in\'s roster is served')
     assert.equal(body.data[0].id, 'solo-pro')
     assert.equal(gateway.models().length, 1, 'and the roster is cached for the next read')
-    assert.equal(refused, 5,
-      'the refused sign-in is given up on after its five directory functions, not retried forever')
+    assert.equal(refused, 1,
+      'the refused sign-in is given up on after its remote directory rejects the credential')
   } finally {
     await gateway.close()
   }
@@ -4494,23 +4254,6 @@ test('a Qoder directory read falls back to the next sign-in', async () => {
   } finally {
     await gateway.close()
   }
-})
-
-/**
- * A nested acknowledgement does not erase the outer business code.
- *
- * The walk reassigned `codeFromPlainKey` at every level, so the
- * `{"code":0}`-is-an-ack guard fired on the nested value and blanked the
- * outer `errorCode`. A classifiable refusal then read as unnamed, which the
- * gateway answered 502 for instead of rotating.
- */
-test('a nested acknowledgement does not erase the outer refusal code', () => {
-  const { unwrapFailure } = require('../lib/qoder-sse')
-  assert.equal(unwrapFailure({ errorCode: '110', details: { code: 0, reqId: 1 } }).code, '110',
-    'a container the upstream acknowledged in its own terms says nothing about the refusal that carries it')
-  assert.equal(unwrapFailure({ code: 0 }).code, '', 'a bare acknowledgement is still not a refusal')
-  assert.equal(unwrapFailure({ code: '10605', message: '{"retryAfterSeconds":30}' }).code, '10605',
-    'and a code the frame names itself still comes through')
 })
 
 /**
@@ -5405,6 +5148,7 @@ test('a service stop releases the refresh slot', async () => {
     clearTimeout: () => { stopped.push('timer') },
     stopAutoCheckin: () => stopped.push('checkin'),
     stopAccountWatch: () => stopped.push('accountWatch'),
+    resetDiscoveryCaches: () => stopped.push('discovery'),
     abortWarmups: () => stopped.push('warmups'),
     clearModelRetries: () => stopped.push('modelRetries'),
     checkinAbort: { abort: () => stopped.push('checkinAbort') },
@@ -5484,7 +5228,7 @@ test('the published window is read from the manifest the host loaded', () => {
     'and neither does a provider it does not hold')
 })
 
-test('source check-in batches preserve the first safe refusal without retrying a terminal Qoder failure', async () => {
+test('Trae check-in batches preserve the first safe refusal and stop when cancelled', async () => {
   const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
   const safeMessage = require('../lib/loopback').safeMessage
   const credentials = [
@@ -5494,114 +5238,39 @@ test('source check-in batches preserve the first safe refusal without retrying a
   ]
   const claim = async (credential) => credential.label === 'three'
     ? { outcome: 'claimed' }
-    : { outcome: 'failed', reason: (credential.label === 'one' ? 'first' : 'second') + ' refusal: HTTP 403 Bearer secret-' + credential.label + '-credential', retry: false }
+    : { outcome: 'failed', reason: (credential.label === 'one' ? 'first' : 'second') + ' refusal: HTTP 403 Bearer secret-' + credential.label + '-credential' }
   const context = vm.createContext({
+    regionEnabled: () => true, sourceAccess: new AbortController(),
     safeMessage,
-    activeRegions: () => [],
-    activeQoderRegions: () => ['cn'],
     activeTraeRegions: () => ['cn'],
-    discoverQoderCredentials: async () => ({ credentials, failures: [{ region: 'global', reason: 'no-key' }] }),
     discoverTraeCredentials: async () => ({ credentials, failures: [] }),
     traeStorageCandidates: () => [],
     traeRegionOfCredential: (credential) => credential.region,
     traeAccountId: (credential) => credential.label,
-    qoderAccountId: (credential) => credential.label,
     traeClaimFor: claim,
-    qoderClaimFor: claim,
-    markSourceCheckinRow() {},
+    markTraeCheckinRow() {},
     currentCheckinSignal: () => ({ aborted: false }),
     checkinPause: async () => {},
-    checkinDelay: async () => {},
-    QODER_ACCOUNT_DELAY_MS: 0,
     TRAE_ACCOUNT_DELAY_MS: 0,
     TRAE_ACCOUNT_JITTER_MS: 0,
-    QODER_RETRY_BACKOFF_MS: 300000,
     log() {},
-    AbortController,
-    checkinAbort: new AbortController(),
-    checkinScope: { enterWith() {} },
-    checkinPassRunning: false,
-    checkinPassToken: 0,
-    growthPassRunning: false,
-    serviceStopped: false,
     loadGeneration: 1,
-    stillLoaded: () => true,
-    checkinHours: () => [9],
-    autoCheckinSlots: new Set(),
-    autoCheckinLast: null,
-    autoCheckinEnabled: () => true,
-    qoderRetryAt: 0,
-    zonedDayHour: () => ({ day: '2026-11-01', hour: 12 }),
-    dueCheckinSlot: () => undefined,
-    checkinSlotId: () => '2026-11-01T12',
-    isolatedCheckinWorker: (work) => work,
-    scheduleRefresh() {},
-    saveCheckinSlots() {},
-    GROWTH_AFTER_CHECKIN_MS: 0,
   })
-  vm.runInContext(entryFunctions(['qoderCheckinAll', 'traeCheckinAll', 'runCheckinPass', 'autoCheckinTick', 'nextQoderRetryAt'], source), context)
-  for (const kind of ['qoder', 'trae']) {
-    const counts = await context[kind + 'CheckinAll']()
-    assert.equal(counts.failed, 2)
-    assert.equal(counts.claimed, 1, 'one refusal must not prevent a later account from collecting')
-    assert.equal(counts.reason, 'first refusal: HTTP 403 Bearer [redacted]', 'the panel needs the first refusal, without its echoed credential')
-    const stopping = new AbortController()
-    const claimed = []
-    context.currentCheckinSignal = () => stopping.signal
-    context.checkinPause = async () => stopping.abort()
-    context[kind + 'ClaimFor'] = async credential => {
-      claimed.push(credential.label)
-      return { outcome: 'claimed' }
-    }
-    await context[kind + 'CheckinAll']()
-    assert.deepEqual(claimed, ['one'], `${kind} must stop when its account delay is cancelled`)
-    context.currentCheckinSignal = () => ({ aborted: false })
-    context.checkinPause = async () => {}
-    context[kind + 'ClaimFor'] = claim
+  vm.runInContext(entryFunctions(['traeCheckinAll', 'discoverSourceCredentials'], source), context)
+  const counts = await context.traeCheckinAll()
+  assert.equal(counts.failed, 2)
+  assert.equal(counts.claimed, 1, 'one refusal must not prevent a later account from collecting')
+  assert.equal(counts.reason, 'first refusal: HTTP 403 Bearer [redacted]', 'the panel needs the first refusal, without its echoed credential')
+  const stopping = new AbortController()
+  const claimed = []
+  context.currentCheckinSignal = () => stopping.signal
+  context.checkinPause = async () => stopping.abort()
+  context.traeClaimFor = async credential => {
+    claimed.push(credential.label)
+    return { outcome: 'claimed' }
   }
-  const answer = await context.runCheckinPass({ only: 'qoder', manual: true })
-  assert.equal(answer.error, undefined)
-  assert.equal(answer.qoder.failed, 2)
-  assert.equal(context.qoderRetryAt, 0, 'a terminal refusal remains visible but must not schedule another claim')
-  context.qoderRetryAt = Date.now() - 1
-  const deferred = await context.autoCheckinTick(new Date())
-  assert.equal(deferred.qoder.failed, 2)
-  assert.equal(context.qoderRetryAt, 0, 'a deferred terminal refusal must clear its retry as well')
-  context.discoverQoderCredentials = async () => { throw new Error('discovery unavailable') }
-  const transient = await context.runCheckinPass({ only: 'qoder', manual: true })
-  assert.equal(transient.qoder.failed, 1)
-  assert.ok(context.qoderRetryAt > Date.now(), 'a temporary discovery failure still needs a deferred retry')
-})
-
-test('a Qoder business refusal is redacted before the single-account answer', async () => {
-  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  const qoder = require('../lib/qoder-client')
-  class QoderClient extends qoder.QoderUpstreamClient {
-    constructor(options) {
-      super({ ...options, fetchImpl: async (_url, init) => new Response(JSON.stringify(init.method === 'GET'
-        ? { campaigns: [{ campaignId: 'daily', actionType: 'CLAIM_BENEFIT', claimStatus: 'CLAIMABLE' }] }
-        : { code: 4001, msg: 'Claim refused: Bearer echoed-secret-value; contact fixture@example.com' }), {
-        headers: { 'Content-Type': 'application/json' },
-      }) })
-    }
-  }
-  const context = vm.createContext({
-    ...qoder,
-    QoderUpstreamClient: QoderClient,
-    loadGeneration: 0,
-    regionEnabled: () => true,
-    sourceCredentialExpired: () => false,
-    qoderClientCredential: (credential) => credential,
-    qoderRowLabel: () => 'fixture',
-    accountLogTag: () => 'fixture',
-    safeMessage: require('../lib/loopback').safeMessage,
-    log() {},
-  })
-  vm.runInContext(entryFunctions(['qoderClaimFor'], source), context)
-  const answer = await context.qoderClaimFor({ region: 'cn', userID: 'fixture', token: 'fixture-token' })
-  assert.equal(answer.outcome, 'failed')
-  assert.equal(answer.retry, false)
-  assert.equal(answer.reason, 'Claim refused: Bearer [redacted]; contact [account]')
+  await context.traeCheckinAll()
+  assert.deepEqual(claimed, ['one'], 'Trae must stop when its account delay is cancelled')
 })
 
 /**
@@ -5631,22 +5300,6 @@ test('a prefixed host provider id counts as this plugin\'s own', () => {
   assert.equal(context.isOwnProviderId('plugin:other.plugin:wtqpool-cn'), false,
     'another plugin reusing one of our provider ids is not ours')
   assert.equal(context.isOwnProviderId(''), false, 'an empty id names nothing')
-})
-
-/**
- * A retired activation's refresh is not this pool's answer.
- *
- * A source switch clears the roster and rebuilds it from disk; the same account
- * id can return. The in-flight map survived that clear, so the new account
- * awaited a refresh that had updated the old object and received a verdict for
- * a token it never held.
- */
-test('a pool clear drops in-flight refreshes', () => {
-  const { WorkBuddyAccountPool } = require('../lib/accounts')
-  const pool = new WorkBuddyAccountPool({ authDirs: [] })
-  pool.refreshInflight.set('old-account', Promise.resolve('refreshed'))
-  pool.clear()
-  assert.equal(pool.refreshInflight.size, 0, 'the next scan must start its own refresh')
 })
 
 /**

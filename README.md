@@ -41,7 +41,7 @@
 2. 在 PI-Desktop「扩展」页打开右上角更多菜单，选择「安装插件包」，选中下载的文件。
 3. 重新启用 WTQ Pool 或重启 PI-Desktop，以刷新提供商列表。
 
-需要 PI-Desktop 0.15.0 或更高版本。从 1.1.x 升级到 1.2.0 后，提供商 ID 改为 `wtqpool-*`，请重新选择模型。
+需要 PI-Desktop 0.16.0 或更高版本，输入框积分控件使用该版本引入的渲染器扩展接口。从 1.1.x 升级到 1.2.0 后，提供商 ID 改为 `wtqpool-*`，请重新选择模型。
 
 ## 使用
 
@@ -51,7 +51,7 @@ PI-Desktop 0.22 起可按 `Alt+Space` 打开启动器，或从命令面板运行
 
 WorkBuddy 5.6 起的 `$wbEncrypted` 登录需要本机应用的解密密钥。Windows 只使用签名有效且公钥受支持的本地安装，管理员进程跳过解密；macOS 会运行本机应用读取密钥，不校验签名，root 进程跳过解密。请使用可信的 WorkBuddy 安装。
 
-面板提供账号池、模型、连接检查和成长中心。每个模型组最多发布 64 个模型。自动签到默认关闭，时间为北京时间 09:00，可在面板修改。签到和「立即执行」可能消耗补签卡或抽奖机会；「立即刷新」仅续期签发满六小时或五分钟内到期的插件管理登录，桌面应用管理的登录由应用续期。
+面板提供账号池、模型、连接检查和成长中心。每个模型组最多发布 64 个模型。自动签到支持 WorkBuddy 和 Trae 国内版，默认关闭，时间为北京时间 09:00，可在面板修改。签到和「立即执行」可能消耗补签卡或抽奖机会；「立即刷新」仅续期签发满六小时或五分钟内到期的插件管理登录，桌面应用管理的登录由应用续期。
 
 ### 添加账号
 
@@ -73,7 +73,8 @@ node .\tools\import-signins.cjs --data $pluginData --from $accountFile
 
 ## 功能
 
-- 账号分配：支持优先使用、轮流使用和临期积分优先；WorkBuddy 另支持同一对话固定账号。
+- 账号列表可按令牌到期时间、积分或名称正反排序。点账号可展开详情，也可一次展开或折叠当前区域的全部账号。
+- 账号分配：支持优先使用、轮流使用和临期积分优先。优先使用从选中账号向下尝试，末尾接回顶部。
 - 输入框积分：显示当前账号积分，点击读数后可以更换账号。
 - 模型目录：启动时加载，过期后按需刷新；停用或登录失效的账号不参与探测。
 - 网关：始终以 SSE 返回 `chat.completion.chunk`。
@@ -104,7 +105,7 @@ Trae、Qoder 冷却默认 60 秒，最长 24 小时。WorkBuddy 登录失效时�
 | --- | --- | --- |
 | `enabled` | `true` | 启用网关 |
 | `sourceWorkbuddy` / `sourceTrae` / `sourceQoder` | `true` | 启用对应来源 |
-| `distribution` | `priority` | WorkBuddy 分发：`priority`、`round-robin`、`expiry` 或 `sticky` |
+| `distribution` | `priority` | WorkBuddy 分发：`priority`、`round-robin` 或 `expiry` |
 | `cooldownSeconds` | `60` | 限流冷却时间 |
 | `authFile` | `""` | WorkBuddy 登录文件；留空时自动发现 |
 | `showComposerPoints` | `false` | 在输入框显示当前账号积分 |

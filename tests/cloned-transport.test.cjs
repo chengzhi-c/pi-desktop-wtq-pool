@@ -86,14 +86,52 @@ for (const [name, open] of Object.entries(clients)) {
       }
     })
   }
+  for (const status of name === 'workbuddy' ? [429, 200] : [429]) {
+    test(`${name} closes a refused HTTP ${status} transport while the host captures a clone`, async () => {
+      let captured, onClose
+      const closed = new Promise(resolve => { onClose = resolve })
+      const server = createServer((_req, res) => {
+        res.on('close', onClose)
+        res.writeHead(status, { 'content-type': status === 200 ? 'application/json' : 'text/plain' })
+        // Exceed every client's error-body bound, then keep the connection open.
+        res.write(status === 200
+          ? JSON.stringify({ code: 6004, msg: 'rate limited', padding: 'x'.repeat(10_000) })
+          : 'rate limited ' + 'x'.repeat(10_000))
+      })
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const result = await open(async (_url, init) => {
+          const response = await fetch(`http://127.0.0.1:${server.address().port}/chat`, init)
+          captured = response.clone().text().then(() => {}, () => {})
+          return response
+        })
+        if (status === 200) {
+          assert.equal(result.ok, true)
+          assert.match(await result.response.text(), /rate limited/)
+        } else {
+          assert.equal(result.ok, false)
+          assert.equal(result.status, status)
+          assert.match(result.message, /^rate limited /)
+        }
+        await within(captured)
+        await within(closed)
+      } finally {
+        server.closeAllConnections()
+        await new Promise(resolve => server.close(resolve))
+        await captured
+      }
+    })
+  }
 }
 
-for (const refused of ['directory', 'reasoning']) {
+for (const refused of ['details', 'directory']) {
   test(`trae closes a refused ${refused} response while the host captures a clone`, async () => {
     const captured = [], closed = []
     const server = createServer((req, res) => {
-      if (refused === 'reasoning' && req.url === '/directory') {
-        res.end(JSON.stringify({ config_info_list: [{ config_name: 'fixture-model' }] }))
+      if (refused === 'details' && req.url === '/directory') {
+        res.end(JSON.stringify({ data: { list: [{
+          function: 'solo_agent', models: [{ name: 'fixture-model', config_source: 1 }],
+        }] } }))
         return
       }
       closed.push(new Promise(resolve => res.once('close', resolve)))
@@ -105,7 +143,7 @@ for (const refused of ['directory', 'reasoning']) {
       credential: async () => ({ accessToken: 'fixture', userId: 'fixture', edition: 'cn', source: 'desktop', expiresAtMs: 0 }),
       identity: async () => ({ machineId: 'fixture', deviceId: 'fixture', platform: 'win32' }),
       fetchImpl: async (url, init) => {
-        const route = String(url).includes('get_detail_param') ? 'directory' : 'reasoning'
+        const route = String(url).includes('get_detail_param') ? 'details' : 'directory'
         const response = await fetch(`http://127.0.0.1:${server.address().port}/${route}`, init)
         captured.push(response.clone().text().then(() => {}, () => {}))
         return response
@@ -114,9 +152,9 @@ for (const refused of ['directory', 'reasoning']) {
     try {
       if (refused === 'directory') await assert.rejects(client.fetchModels(), /HTTP 403/)
       else {
-        const result = await client.fetchModels()
-        assert.deepEqual(result.models.map(model => model.id), ['fixture-model'])
-        assert.equal(result.partial, false)
+        const read = await client.fetchModels()
+        assert.deepEqual(read.models.map(model => model.id), ['fixture-model'])
+        assert.equal(read.partial, true)
       }
       assert.ok(closed.length > 0)
       await within(Promise.all([...captured, ...closed]))
@@ -124,6 +162,31 @@ for (const refused of ['directory', 'reasoning']) {
       server.closeAllConnections()
       await new Promise(resolve => server.close(resolve))
       await Promise.all(captured)
+    }
+  })
+}
+
+for (const [name, open, frame, status] of [
+  ['Qoder', require('../lib/qoder-shim').openQoderResponse,
+    'data: {"code":110,"message":"daily quota spent","retryAfterSeconds":3600}\n\n', 429],
+  ['Trae', require('../lib/trae-shim').openTraeResponse,
+    'event: error\ndata: {"code":1005,"message":"quota spent"}\n\n', 402],
+]) {
+  test(`${name} returns a refusal while the host reads a cloned response`, async () => {
+    let controller
+    const response = new Response(new ReadableStream({
+      start(next) { controller = next; next.enqueue(new TextEncoder().encode(frame)) },
+    }))
+    const capture = response.clone().body.getReader()
+    await capture.read()
+    const answer = open(response, 'fixture')
+    try {
+      const result = await within(answer)
+      assert.equal(result.status, status)
+    } finally {
+      controller.close()
+      await answer
+      await capture.cancel()
     }
   })
 }
