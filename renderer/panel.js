@@ -165,6 +165,11 @@ var EN = {
   "checkin.claimed": "claimed +{credit} credits",
   "checkin.claiming": "Checking in…",
   "models.serviceModels": "Models for this service",
+  "models.providerName": "Service name",
+  "models.providerNameHelp": "Display name of this AI service in PI-Desktop's model settings. Leave blank to restore the default; restart PI-Desktop to apply.",
+  "models.providerNameSaved": "Service name saved",
+  "models.providerNameReset": "Reset",
+  "models.providerNameInvalid": "Service name cannot contain control characters or exceed 80 characters.",
   "models.fetchModelList": "Fetch list",
   "models.modelsLoading": "Fetching model list…",
   "models.searchModel": "Search models…",
@@ -479,6 +484,11 @@ var ZH = {
   "checkin.claimed": "已领取 +{credit} 积分",
   "checkin.claiming": "签到中…",
   "models.serviceModels": "该服务的模型",
+  "models.providerName": "服务名称",
+  "models.providerNameHelp": "在 PI-Desktop 模型配置中显示的 AI 服务名称。留空保存可恢复默认；修改后需重启 PI-Desktop 生效。",
+  "models.providerNameSaved": "服务名称已保存",
+  "models.providerNameReset": "恢复默认",
+  "models.providerNameInvalid": "服务名称不能包含控制字符，且最多 80 个字符。",
   "models.fetchModelList": "获取列表",
   "models.modelsLoading": "正在获取模型列表…",
   "models.searchModel": "搜索模型…",
@@ -871,6 +881,8 @@ var growthDestinations = new Map();
 var doctorResult = null;
 /** Hours text typed but not yet saved, so a poll cannot overwrite it. */
 var autoHoursDraft = null;
+/** gateway key -> unsaved provider display name text. */
+var providerNameDrafts = Object.create(null);
 /** Account ids whose credit package list the user opened. Absent = collapsed. */
 var openCredits = {};
 var openAccounts = new Set();
@@ -3262,7 +3274,57 @@ function pageScrollTo(top) {
  * ticked), the fetch button - the pool only, because a scan is what re-reads
  * its catalog - and a search restricted to id / name / alias.
  */
+function currentProviderGatewayKey() {
+  var region = activeSource === "workbuddy" ? activeRegion : activeRegionOf(activeSource);
+  return activeSource === "workbuddy" ? region : activeSource + ":" + region;
+}
+
+function renderProviderNameBar() {
+  var key = currentProviderGatewayKey();
+  var savedMap = state && state.providerNames && typeof state.providerNames === "object" ? state.providerNames : {};
+  var defaultMap = state && state.defaultProviderNames && typeof state.defaultProviderNames === "object" ? state.defaultProviderNames : {};
+  var saved = typeof savedMap[key] === "string" ? savedMap[key] : "";
+  var fallback = typeof defaultMap[key] === "string" ? defaultMap[key] : "";
+  var shown = Object.prototype.hasOwnProperty.call(providerNameDrafts, key) ? providerNameDrafts[key] : saved;
+  var dirty = shown.trim() !== saved;
+
+  $("providerNameLabel").textContent = t("models.providerName");
+  $("providerNameHint").textContent = t("models.providerNameHelp");
+
+  var input = $("providerNameInput");
+  input.placeholder = fallback;
+  input.setAttribute("aria-label", t("models.providerName"));
+  if (input.value !== shown) input.value = shown;
+  input.disabled = busy !== null || state === null;
+
+  var saveBtn = $("providerNameSave");
+  saveBtn.textContent = busy === "providerName" ? t("models.saving") : t("btn.save");
+  saveBtn.disabled = busy !== null || state === null || !dirty;
+
+  var resetBtn = $("providerNameReset");
+  resetBtn.textContent = t("models.providerNameReset");
+  resetBtn.disabled = busy !== null || state === null || (saved === "" && shown.trim() === "");
+}
+
+function saveProviderName(key, rawValue) {
+  var trimmed = String(rawValue || "").trim();
+  if (trimmed.length > 80 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    note(t("models.providerNameInvalid"));
+    return;
+  }
+  runBusy("providerName", function () {
+    return invoke("xd.setProviderName", { gateway: key, name: trimmed }).then(function (next) {
+      delete providerNameDrafts[key];
+      return next;
+    });
+  }).then(function () {
+    announce(t("models.providerNameSaved"));
+    note(t("models.applyHint"), "warn");
+  }).catch(function () {});
+}
+
 function renderModels() {
+  renderProviderNameBar();
   var page = modelPage();
   var list = page.list;
   // The draft is keyed on the gateway and the exact set of ids it was built
@@ -5174,6 +5236,30 @@ function bind() {
   $("discardBtn").addEventListener("click", discardDraft);
   $("modelSearch").addEventListener("input", renderModels);
   $("chosenSearch").addEventListener("input", renderChosen);
+  $("providerNameInput").addEventListener("input", function () {
+    providerNameDrafts[currentProviderGatewayKey()] = $("providerNameInput").value;
+    renderProviderNameBar();
+  });
+  $("providerNameInput").addEventListener("keydown", function (event) {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    var saveBtn = $("providerNameSave");
+    if (!saveBtn.disabled) saveProviderName(currentProviderGatewayKey(), $("providerNameInput").value);
+  });
+  $("providerNameSave").addEventListener("click", function () {
+    saveProviderName(currentProviderGatewayKey(), $("providerNameInput").value);
+  });
+  $("providerNameReset").addEventListener("click", function () {
+    var key = currentProviderGatewayKey();
+    var savedMap = state && state.providerNames && typeof state.providerNames === "object" ? state.providerNames : {};
+    var saved = typeof savedMap[key] === "string" ? savedMap[key] : "";
+    if (saved === "") {
+      delete providerNameDrafts[key];
+      renderProviderNameBar();
+      return;
+    }
+    saveProviderName(key, "");
+  });
   $("modelSelectAll").addEventListener("change", toggleAllVisible);
   $("modelFetchBtn").addEventListener("click", fetchModelList);
   // The composer readout switch: bound once here because the button is a static

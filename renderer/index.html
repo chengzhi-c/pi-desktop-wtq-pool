@@ -113,6 +113,13 @@
            selection, which gateway the save writes - is answered in panel.js,
            so Trae and Qoder get the pool's own editor instead of a copy. -->
       <div class="regions" id="modelRegionTabs" role="group" aria-label="Region"></div>
+      <div class="provider-name-bar" id="providerNameBar">
+        <label class="provider-name-label" for="providerNameInput" id="providerNameLabel"></label>
+        <input type="text" id="providerNameInput" class="text-input provider-name-input" maxlength="80" />
+        <button type="button" id="providerNameSave" class="small ic-check"></button>
+        <button type="button" id="providerNameReset" class="ghost small"></button>
+        <details class="help-note"><summary class="ic-info" data-help-label="models.providerName"></summary><p class="help-content" id="providerNameHint"></p></details>
+      </div>
       <!-- Two columns, like PI-Desktop's own model sheet: the roster on the
            left, the settings of the ticked models on the right. The grid
            collapses to one column (roster above settings) once the window is

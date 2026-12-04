@@ -14,6 +14,15 @@
     disabledRegions: [],
     unpublishedDeclarations: [],
     modelCap: 64,
+    providerNames: {},
+    defaultProviderNames: {
+      cn: 'WTQ Pool (CN)',
+      global: 'WTQ Pool (Global)',
+      'trae:cn': 'WTQ Pool Trae (CN)',
+      'trae:ai': 'WTQ Pool Trae (Global)',
+      'qoder:cn': 'WTQ Pool Qoder (CN)',
+      'qoder:global': 'WTQ Pool Qoder (Global)',
+    },
     distribution: 'priority',
     showComposerPoints: true,
     autoCheckin: {

@@ -188,6 +188,58 @@ const OWN_PROVIDER_IDS = new Set([
   ...Object.values(TRAE_PROVIDER_ID_BY_REGION),
   ...Object.values(QODER_PROVIDER_ID_BY_REGION),
 ]);
+/** Gateway keys accepted by per-gateway settings (`modelSelection`, `providerNames`). */
+const GATEWAY_KEY_RE = /^(cn|global|trae:cn|trae:ai|qoder:cn|qoder:global)$/;
+/** Maximum length of a user-defined provider display name. */
+const MAX_PROVIDER_NAME_LENGTH = 80;
+
+function gatewayKeyOf(source, region) {
+  return source === "workbuddy" ? region : source + ":" + region;
+}
+
+function defaultProviderNames() {
+  return {
+    cn: PROVIDER_NAME_BY_REGION.cn,
+    global: PROVIDER_NAME_BY_REGION.global,
+    "trae:cn": TRAE_PROVIDER_NAME_BY_REGION.cn,
+    "trae:ai": TRAE_PROVIDER_NAME_BY_REGION.ai,
+    "qoder:cn": QODER_PROVIDER_NAME_BY_REGION.cn,
+    "qoder:global": QODER_PROVIDER_NAME_BY_REGION.global,
+  };
+}
+
+function defaultProviderName(source, region) {
+  return defaultProviderNames()[gatewayKeyOf(source, region)];
+}
+
+/** Validate a custom provider display name; empty string clears the override. */
+function parseProviderName(raw) {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_PROVIDER_NAME_LENGTH) return undefined;
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** User-defined provider display names stored in settings, filtered to valid entries. */
+function customProviderNames() {
+  const raw = settings.providerNames;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const key of Object.keys(raw)) {
+    if (!GATEWAY_KEY_RE.test(key)) continue;
+    const parsed = parseProviderName(raw[key]);
+    if (parsed !== undefined && parsed !== "") out[key] = parsed;
+  }
+  return out;
+}
+
+/** Effective provider display name: user override when set, else the built-in default. */
+function providerNameOf(source, region) {
+  const key = gatewayKeyOf(source, region);
+  const custom = customProviderNames()[key];
+  return custom !== undefined ? custom : defaultProviderName(source, region);
+}
 /**
  * Whether a host provider id names one of this plugin's own rows.
  *
@@ -1862,7 +1914,7 @@ function descriptorFor(region) {
     : PLACEHOLDER_BASE_URL;
   return {
     id: PROVIDER_ID_BY_REGION[region],
-    name: PROVIDER_NAME_BY_REGION[region],
+    name: providerNameOf("workbuddy", region),
     baseUrl,
     apiStyle: "chat_completions",
     authKind: "none",
@@ -2014,21 +2066,24 @@ function syncDeclaration() {
   return result;
 }
 
-/** Rebind a retained roster to the address the current run serves on. */
+/** Rebind a retained roster to the address and name the current run serves on. */
 function warmingDescriptor(provider) {
   for (const [region, id] of Object.entries(PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
     const runtime = runtimes.get(region);
     if (runtime?.baseUrl === PLACEHOLDER_BASE_URL) return undefined;
-    return { ...provider, baseUrl: descriptorFor(region).baseUrl };
+    const current = descriptorFor(region);
+    return { ...provider, ...current.name ? { name: current.name } : {}, baseUrl: current.baseUrl };
   }
   for (const [region, id] of Object.entries(TRAE_PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
-    return { ...provider, baseUrl: descriptorForTrae(region).baseUrl };
+    const current = descriptorForTrae(region);
+    return { ...provider, ...current.name ? { name: current.name } : {}, baseUrl: current.baseUrl };
   }
   for (const [region, id] of Object.entries(QODER_PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
-    return { ...provider, baseUrl: descriptorForQoder(region).baseUrl };
+    const current = descriptorForQoder(region);
+    return { ...provider, ...current.name ? { name: current.name } : {}, baseUrl: current.baseUrl };
   }
   return undefined;
 }
@@ -2513,7 +2568,7 @@ function descriptorForSource(source, region) {
   const preferred = spec.ports[region];
   return {
     id: spec.providerIds[region],
-    name: spec.providerNames[region],
+    name: providerNameOf(source, region),
     baseUrl: "http://127.0.0.1:" + preferred + "/v1",
     apiStyle: "chat_completions",
     authKind: "none",
@@ -4034,6 +4089,8 @@ async function statusDocument(options) {
     // The panel marks the ticks this run cannot publish, so it reads the same
     // ceiling the declaration applies instead of remembering a number of its own.
     modelCap: MAX_MODELS,
+    providerNames: customProviderNames(),
+    defaultProviderNames: defaultProviderNames(),
     distribution: distributionSetting(),
     showComposerPoints: settings.showComposerPoints === true,
     autoCheckin: {
@@ -5040,6 +5097,35 @@ async function handlePanelInvoke(channel, payload) {
         throw panelError("the selection could not be written to the plugin settings file", "SAVE_FAILED");
       }
       if (requested === "cn" || requested === "global") applyEffectiveSelection(requested);
+      syncDeclaration();
+      return await statusDocument({ allowNetwork: false });
+    }
+
+    case "xd.setProviderName": {
+      const requested = typeof payload?.gateway === "string" ? payload.gateway : "";
+      if (!GATEWAY_KEY_RE.test(requested)) {
+        throw panelError("unknown gateway", "INVALID");
+      }
+      const parsed = parseProviderName(payload?.name);
+      if (parsed === undefined) {
+        throw panelError("invalid provider name", "INVALID");
+      }
+      const stored = await mutateSettings("providerNames", (current) => {
+        const next = {};
+        if (current !== null && typeof current === "object" && !Array.isArray(current)) {
+          for (const key of Object.keys(current)) {
+            if (!GATEWAY_KEY_RE.test(key)) continue;
+            const held = parseProviderName(current[key]);
+            if (held !== undefined && held !== "") next[key] = held;
+          }
+        }
+        if (parsed === "") delete next[requested];
+        else next[requested] = parsed;
+        return next;
+      });
+      if (stored !== true) {
+        throw panelError("the provider name could not be written to the plugin settings file", "SAVE_FAILED");
+      }
       syncDeclaration();
       return await statusDocument({ allowNetwork: false });
     }

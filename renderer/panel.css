@@ -1108,6 +1108,31 @@ button.growth-day { cursor: pointer; }
 
 /* ---------------------------------------------------- model columns */
 
+.provider-name-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: var(--xd-radius-small);
+  background: var(--xd-softer);
+}
+.provider-name-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--xd-fg);
+  white-space: nowrap;
+}
+.provider-name-input {
+  flex: 1 1 200px;
+  min-width: 140px;
+  width: auto;
+  height: 32px;
+  padding: 4px 9px;
+}
+.provider-name-bar .small { height: 32px; }
+
 /*
  * The panel keeps its declared 760px width, so the two columns have to earn
  * their place inside 732px of usable width. Both panes read comfortably at
