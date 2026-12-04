@@ -88,15 +88,6 @@ function loadMatcher(providers) {
   }
 }
 
-/**
- * A label two pools both publish answers nothing.
- *
- * The tags in the declaration keep this from happening, but a manifest written
- * before they existed, or one whose labels were edited by hand, still carries
- * the same name for two pools. Picking either one would put one account group's
- * balance beside the other's model, which is the failure this whole path is
- * shaped to avoid, so the row is dropped instead.
- */
 test('a label two pools both publish resolves to neither of them', () => {
   const shared = {
     id: 'wtqpool-cn', models: [{ id: 'step-5-preview', name: 'Step-5-Preview \u00b7 x0.00' }],
@@ -195,14 +186,6 @@ test('a failed host model-list read keeps ambiguous chip texts unresolved until 
   }
 })
 
-/**
- * A label the host has not re-imported yet still resolves.
- *
- * The plugin rewrites its manifest after the host read it, so a label change
- * reaches the picker and the chip one load later. The chip keeps printing the
- * previous declaration's text until then; resolving only against the file would
- * hide the readout for every model whose label the plugin just changed.
- */
 test('the chip text from the host\'s loaded declaration still resolves', () => {
   const file = [{ id: 'wtqpool-cn', models: [{ id: 'hy4free', name: 'Hy4 \u00b7 x0.00' }] }]
   const host = [{ id: 'wtqpool-cn', models: [{ id: 'hy4free', name: 'Hy4 \u00b7 x0.00 (CN)' }] }]

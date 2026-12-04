@@ -472,15 +472,6 @@ test('a run survives the cooldown it just imposed', async () => {
     `a limit 16 minutes after the last one is still part of the run, so the window stays at the cap (got ${held}ms)`)
 })
 
-/**
- * A sign-in with no identity stays one account across a renewal.
- *
- * The pool keys such a credential by its source path, so a renewal that wrote a
- * copy into the plugin's directory under a new name became a *second account*:
- * two ids, one token, and each id spent the one refresh token. The second
- * rotation was refused and the account got a session hold while a working token
- * sat beside it. Adoption already refuses this copy; renewal must too.
- */
 test('a renewal does not split an identity-less sign-in into two accounts', async () => {
   const dir = scratch('idless')
   const file = path.join(dir, 'workbuddy-desktop.info')
@@ -511,13 +502,6 @@ test('a renewal does not split an identity-less sign-in into two accounts', asyn
   assert.equal(rows[0].credential.refreshToken, 'refresh-rot-1', 'and the renewed token is the one in force')
 })
 
-/**
- * A renewal that cannot write its file keeps the token the upstream minted.
- *
- * The rotation retires the previous refresh token, so throwing the answer away
- * loses the account: the old token is spent and the next renewal is refused. A
- * disk that would not take the file must not cost a credential.
- */
 test('a renewal whose file write fails keeps the new token in memory', async () => {
   const dir = scratch('persistfail')
   writeSignIn(dir, 'workbuddy-desktop', '90000000111')

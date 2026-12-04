@@ -51,7 +51,7 @@ const {
 const { WorkBuddyUpstreamClient, regionOf, upstreamErrorKind, readErrorBody } = require("./lib/upstream");
 const { discoverTraeCredentials, traeAccountKey, traeRegionOfCredential, traeStorageCandidates, traeWindowsAppNames, resetTraeCredentialCache } = require("./lib/trae-discovery");
 const { createTraeGateway } = require("./lib/trae-gateway");
-const { resolveTraeIdentity, pickTraeStorageIdentity, TRAE_STORAGE_MISSING_PREFIX } = require("./lib/trae-identity");
+const { resolveTraeIdentity, pickTraeStorageIdentity } = require("./lib/trae-identity");
 const { TraeSoloUpstreamClient, TRAE_CHECKIN_DEVICE_CLAIMED, traeVariantFor } = require("./lib/trae-upstream");
 const { discoverQoderCredentials, resetQoderCredentialCache } = require("./lib/qoder-credentials");
 const { createQoderGateway } = require("./lib/qoder-gateway");
@@ -539,7 +539,6 @@ function resetSourceActivationState() {
   sourceFailureHold.clear();
   sourceCreditExpiry.clear();
   sourceRotation.clear();
-  traeIdentityBlockers.clear();
 }
 /**
  * Set when the plugin is going away, so a pass already in flight stops early.
@@ -1199,6 +1198,9 @@ function gatewayOverrides(key) {
 function sourceModelView(key, model, native) {
   const id = String(model.id || "").trim();
   const override = gatewayOverrides(key)[id] ?? {};
+  const editedLevels = Array.isArray(override.thinkingLevels)
+    ? HOST_THINKING_LEVELS.filter((level) => override.thinkingLevels.includes(level))
+    : [];
   const nativeName = typeof model.name === "string" && model.name !== "" ? model.name : id;
   const alias = typeof override.alias === "string" && override.alias.trim() !== "" ? override.alias.trim() : undefined;
   // The highest window the model accepts: its Max tier when the directory states
@@ -1271,20 +1273,8 @@ function sourceModelView(key, model, native) {
     ...Array.isArray(native.thinkingLevels) && native.thinkingLevels.length > 0
       ? { nativeThinkingLevels: [...native.thinkingLevels] }
       : {},
-    // The user's level list, when they set one. The fields above carry a
-    // `native` twin beside them; this one and `multiplier` do not, because a
-    // gateway publishes whatever levels it advertises rather than a stored
-    // default, and the declaration decides what to do with an edited list.
-    ...Array.isArray(override.thinkingLevels) && override.thinkingLevels.length > 0
-      ? { thinkingLevels: override.thinkingLevels }
-      : {},
-    // The level the panel saved as this model's default. It is published only
-    // when it survives the model's own list, but it has to reach the
-    // declaration: the host applies it to requests that name no effort, and a
-    // stored default the row never published was a setting that did nothing.
-    ...typeof override.defaultThinkingLevel === "string" && override.defaultThinkingLevel !== ""
-      ? { defaultThinkingLevel: override.defaultThinkingLevel }
-      : {},
+    ...editedLevels.length > 0 ? { thinkingLevels: editedLevels } : {},
+    defaultThinkingLevel: override.defaultThinkingLevel ?? native.defaultThinkingLevel,
     // The upstream cost, read-only: it is the gateway's price, not a setting, so
     // there is no override and no `nativeMultiplier` beside it. WorkBuddy models
     // carry the same field, which is what the panel's cost chip reads.
@@ -2444,6 +2434,7 @@ function traeNativeOf(model) {
     // editor can offer the control and a stored override has something to edit.
     thinkingLevels: (model.reasoning ? model.reasoning.supported : [])
       .filter((level) => HOST_THINKING_LEVELS.includes(level)),
+    defaultThinkingLevel: model.reasoning?.defaultEffort,
     // The directory's own effective (post-discount) rate, the same figure the
     // IDE prints beside a model. A row that states none stays unlabelled rather
     // than being given a guessed cost, so this is spread rather than defaulted.
@@ -2467,15 +2458,9 @@ function sourceDeclarationModels(source, region) {
     if (id.length > MAX_MODEL_ID_LENGTH || seen.has(id)) continue;
     if (enabled !== null && !enabled.has(id)) continue;
     seen.add(id);
-    const advertised = view.nativeThinkingLevels ?? [];
-    // The user's edit, when they made one: the panel saves it and the row then
-    // shows "advanced", so a stored list that never reaches the declaration is
-    // an edit that reads as saved and changes nothing.
-    const edited = Array.isArray(view.thinkingLevels) && view.thinkingLevels.length > 0
-      ? view.thinkingLevels.filter((level) => HOST_THINKING_LEVELS.includes(level))
-      : [];
-    const levels = edited.length > 0 ? HOST_THINKING_LEVELS.filter((level) => edited.includes(level)) : advertised;
-    const published = offersThinking(levels) ? levels : ["off"];
+    const levels = view.thinkingLevels ?? view.nativeThinkingLevels ?? [];
+    const reasoning = offersThinking(levels);
+    const published = reasoning ? levels : ["off"];
     const entry = {
       id: view.id,
       // Same label rule as WorkBuddy's declaration: the user's alias verbatim,
@@ -2488,9 +2473,9 @@ function sourceDeclarationModels(source, region) {
       // An empty list is read by the host as "offer every level". A lone
       // "off" is how a model with no levels is kept off that ladder.
       thinkingLevels: published,
-      ...offersThinking(published) ? { supportsReasoningEffort: true } : {},
+      ...reasoning ? { supportsReasoningEffort: true } : {},
     };
-    if (typeof view.defaultThinkingLevel === "string" && published.includes(view.defaultThinkingLevel)) {
+    if (published.includes(view.defaultThinkingLevel)) {
       entry.defaultThinkingLevel = view.defaultThinkingLevel;
     }
     models.push(entry);
@@ -2559,6 +2544,8 @@ function qoderNativeOf(model) {
     // The levels this model advertises, in the host's own names, so the panel's
     // editor can offer the control and a stored override has something to edit.
     thinkingLevels: qoderThinkingLevelsFor(model),
+    // Qoder's default is inside the enabled-thinking table. Optional thinking has a separate switch.
+    defaultThinkingLevel: model.alwaysThinking ? model.defaultEffort : undefined,
   };
 }
 
@@ -3293,13 +3280,14 @@ const SOURCE_PROBE_TIMEOUT_MS = 8000;
  * row's figures — a flaky network is not "no quota".
  */
 async function traeRowProbe(credential, previous) {
+  const desktop = credential.source === "desktop";
   if (sourceCredentialExpired(credential, Date.now())) return previous;
   const signal = AbortSignal.any([sourceAccess.signal, AbortSignal.timeout(SOURCE_PROBE_TIMEOUT_MS)]);
   try {
     const desktopCandidates = traeStorageCandidates().filter((entry) => entry.source === "desktop");
     const client = new TraeSoloUpstreamClient({
       credential: async () => credential,
-      identity: () => resolveTraeIdentity(desktopCandidates, credential.edition),
+      identity: () => (desktop ? pickTraeStorageIdentity : resolveTraeIdentity)(desktopCandidates, credential.edition),
     });
     // The international region is subscription-based: it has no Work-credit
     // totals and no daily check-in, so its usage surface is the plan the pay
@@ -3312,11 +3300,11 @@ async function traeRowProbe(credential, previous) {
       };
     }
     const [status, usage] = await Promise.all([
-      client.fetchCheckinStatus(signal),
+      desktop ? client.fetchCheckinStatus(signal) : undefined,
       client.fetchUsageSummary(signal),
     ]);
     return {
-      checkin: {
+      checkin: status && {
         active: status.enable !== false,
         todayCheckedIn: status.checkedIn === true,
         deviceCheckedIn: status.didCheckedIn === true,
@@ -3400,6 +3388,11 @@ async function qoderRowProbe(credential, previous) {
 
 /** The roster and composer share this row; only its latest probe writes credits and expiry. */
 async function refreshSourceRow(source, credential, row, current) {
+  if (source === "trae") {
+    row.loginSource = credential.source;
+    row.app = traeAppLabelOf(credential);
+    if (credential.source !== "desktop") delete row.checkin;
+  }
   const read = source === "trae" ? traeRowProbe(credential, row) : qoderRowProbe(credential, row);
   sourceRowReads.set(row, read);
   const probe = await read;
@@ -3434,7 +3427,6 @@ async function refreshSourceAccounts(generation = loadGeneration) {
         overrides.set(id, label);
         row.label = label;
         Object.assign(row, {
-          app: traeAppLabelOf(credential),
           email: credential.email === label ? undefined : credential.email,
           expiresAt: credential.expiresAtMs,
           expired: sourceCredentialExpired(credential, now),
@@ -3535,9 +3527,6 @@ function resetDiscoveryCaches() {
   sourceAccess = new AbortController();
   resetQoderCredentialCache();
   resetTraeCredentialCache();
-  // The identity probe is memoised per edition; a desktop sign-in made
-  // after the last probe must not keep the hint for the rest of the process.
-  traeIdentityBlockers.clear();
 }
 
 /** Push the settings that affect discovery, cooldown and the picker. */
@@ -3937,7 +3926,7 @@ async function statusDocument(options) {
           nativeSupportsImages: model.supportsImages,
           nativeThinkingLevels: model.supportedEfforts === undefined || model.supportedEfforts.length === 0
             ? []
-            : [...model.supportedEfforts],
+            : thinkingLevelsFor(model),
           thinkingLevels: levels,
           ...effective.defaultThinkingLevel === undefined
             ? {}
@@ -4314,7 +4303,10 @@ async function sourceDoctorDetail(spec) {
     const found = await discoverSourceCredentials(spec.source, regions);
     const failures = found.failures.length > 0 ? `; ${found.failures.length} ${spec.unreadable}` : "";
     if (found.credentials.length === 0) {
-      return { ok: false, detail: `enabled; no ${spec.label} sign-in found (${spec.hint})${failures}` };
+      const apps = spec.source === "trae"
+        ? regions.map((region) => region === "cn" ? "Trae CN or TRAE SOLO CN" : "Trae (international desktop)").join(" or ")
+        : spec.label;
+      return { ok: false, detail: `enabled; no ${spec.label} sign-in found (sign in to ${apps}, then run the check again)${failures}` };
     }
     const byRegion = {};
     for (const credential of found.credentials) {
@@ -4360,7 +4352,6 @@ function traeDoctorDetail() {
   return sourceDoctorDetail({
     source: "trae",
     label: "Trae",
-    hint: "sign in to Trae CN / TRAE SOLO CN, then run the check again",
     unreadable: "unreadable files",
     regionOf: traeRegionOfCredential,
     activeRegions: activeTraeRegions,
@@ -4374,28 +4365,12 @@ function qoderDoctorDetail() {
   return sourceDoctorDetail({
     source: "qoder",
     label: "Qoder",
-    hint: "sign in to Qoder, then run the check again",
     unreadable: "unreadable app dir(s)",
     regionOf: (credential) => credential.region,
     activeRegions: activeQoderRegions,
     declarationModels: qoderDeclarationModels,
     gateways: qoderGateways,
   });
-}
-
-/**
- * Why the at-rest keys could not be fetched, or "" when they are fine.
- *
- * The answer comes from `lib/at-rest`, which owns the keys and their failure
- * back-off. It quotes the desktop app's own stderr, so it is redacted and
- * bounded like every other upstream sentence this report carries.
- */
-function atRestKeyReason() {
-  try {
-    return safeMessage(atRestKeyFailure() || "").slice(0, 500);
-  } catch (error) {
-    return "the at-rest key state could not be read (" + safeMessage(error) + ")";
-  }
 }
 
 /** A readable report of everything that has to hold for a chat to reach upstream. */
@@ -4519,11 +4494,7 @@ async function doctorReport() {
       );
       continue;
     }
-    const detail = !hostMatches
-      ? "the host still routes " + hostPublished + " but this gateway is on " + bound +
-        " - restart PI-Desktop so the host re-reads the manifest"
-      : "the manifest publishes " + published + " but this gateway is on " + bound +
-        " - restart PI-Desktop so the host re-reads the manifest";
+    const detail = "published address differs from the listening endpoint (" + bound + ") - restart PI-Desktop";
     push(PROVIDER_NAME_BY_REGION[region] + ": published address", false, detail);
   }
 
@@ -4572,11 +4543,7 @@ async function doctorReport() {
         push(label + ": published address", true, "matches the endpoint this gateway bound (" + bound + ")");
         continue;
       }
-      const detail = !hostMatches
-        ? "the host still routes " + hostPublished + " but this gateway is on " + bound +
-          " - restart PI-Desktop so the host re-reads the manifest"
-        : "the manifest publishes " + published + " but this gateway is on " + bound +
-          " - restart PI-Desktop so the host re-reads the manifest";
+      const detail = "published address differs from the listening endpoint (" + bound + ") - restart PI-Desktop";
       push(label + ": published address", false, detail);
     }
   }
@@ -4590,7 +4557,7 @@ async function doctorReport() {
   // absence ambiguous. The id matches the DeepSeek Harness build, so a report
   // copied out of either panel reads the same.
   if (sourceEnabled("workbuddy")) {
-    const atRest = atRestKeyReason();
+    const atRest = safeMessage(atRestKeyFailure());
     push("at-rest-key", atRest === "", atRest === "" ? "no at-rest key failure" : atRest);
   }
 
@@ -6297,7 +6264,7 @@ async function traeCheckinAll() {
     log("warn", "[trae:cn] check-in could not read its sign-ins: " + reason);
     return { ...counts, failed: 1, reason };
   }
-  const cnCredentials = found.credentials;
+  const cnCredentials = found.credentials.filter((entry) => entry.source === "desktop");
   // One check-in per device per day, keyed on the x-device-id of the install
   // the sign-in came from. CN and SOLO are separate installs and can carry
   // different ids, so a spent device only covers the edition that reported it.
@@ -6327,52 +6294,6 @@ async function traeCheckinAll() {
 }
 
 /**
- * Why this machine's Trae identity cannot pass the check-in endpoint, probed
- * once per edition.
- *
- * Two shapes are refused. A CLI-derived identity is synthesised from a hash
- * when no desktop storage can be read. And an install holding two
- * device-center ids - two Trae accounts signed in to the same edition - has no
- * persisted device number to send, so the fallback is a hash too. Both arrive
- * as a bare 9074, which told the user nothing they could act on; the suffix
- * names the one thing that fixes each. Whether this machine is in either state
- * is a property of the install rather than of the account, so it is asked once
- * per edition and remembered.
- */
-const traeIdentityBlockers = new Map();
-
-async function traeIdentityBlocker(desktopCandidates, edition) {
-  if (traeIdentityBlockers.has(edition)) return traeIdentityBlockers.get(edition);
-  let blocker = "";
-  try {
-    const identity = await pickTraeStorageIdentity(desktopCandidates, edition);
-    if (identity.deviceIdIsFallback === true) {
-      blocker = "this install holds more than one Trae sign-in, so no persisted device id could be sent; sign out of the extra account in the Trae desktop app";
-    }
-  } catch (error) {
-    // Only a missing storage file falls back to the CLI; an unreadable one is
-    // rethrown by `resolveTraeIdentity` instead, so it is not this case.
-    if (error instanceof Error && error.message.startsWith(TRAE_STORAGE_MISSING_PREFIX)) {
-      blocker = "the identity came from the Trae CLI fallback; sign in to the Trae desktop app so a real device id is used";
-    }
-  }
-  traeIdentityBlockers.set(edition, blocker);
-  return blocker;
-}
-
-/**
- * One Trae check-in refusal as the panel should read it.
- *
- * A refused identity is answered with a bare code, which told the user
- * nothing they could act on. The suffix names the one thing that fixes it.
- */
-async function traeCheckinReason(base, credential, desktopCandidates) {
-  // A classification that cannot be made is not worth losing the refusal over.
-  const blocker = await traeIdentityBlocker(desktopCandidates, credential.edition).catch(() => "");
-  return blocker === "" ? base : base + " - " + blocker;
-}
-
-/**
  * One Trae account's daily credits: `{outcome, reason?}`.
  *
  * The status read comes first, so an account that already checked in costs one
@@ -6394,7 +6315,7 @@ async function traeClaimFor(credential, desktopCandidates) {
   const client = new TraeSoloUpstreamClient({
     credential: async () => credential,
     identity: async () => {
-      identity ??= await resolveTraeIdentity(desktopCandidates, credential.edition);
+      identity ??= await pickTraeStorageIdentity(desktopCandidates, credential.edition);
       if (!active()) throw new Error("Trae check-in cancelled");
       return identity;
     },
@@ -6425,16 +6346,13 @@ async function traeClaimFor(credential, desktopCandidates) {
       log("info", "[trae:cn] check-in already used by this device for " + accountLogTag(label) + ": " + safeMessage(claim.message ?? ""));
       return { outcome: "skipped", deviceCheckedIn: true };
     }
-    const reason = await traeCheckinReason(
-      "code " + claim.code + (claim.message === undefined ? "" : " " + safeMessage(claim.message)),
-      credential,
-      desktopCandidates,
-    );
+    let reason = "code " + claim.code + (claim.message === undefined ? "" : " " + safeMessage(claim.message));
+    if (claim.code === 9074 && identity?.deviceIdIsFallback) reason += " - open the Trae desktop app and sign in again to refresh the device ID";
     log("warn", "[trae:cn] check-in refused for " + accountLogTag(label) + ": " + reason);
     return { outcome: "failed", reason };
   } catch (error) {
     if (!active()) return { outcome: "skipped" };
-    const reason = await traeCheckinReason(safeMessage(error), credential, desktopCandidates);
+    const reason = safeMessage(error);
     log("warn", "[trae:cn] check-in failed for " + accountLogTag(label) + ": " + reason);
     return { outcome: "failed", reason };
   }
@@ -6445,7 +6363,7 @@ function markTraeCheckinRow(id, region, outcome) {
   const checkedToday = outcome?.outcome === "claimed" || outcome?.todayCheckedIn === true;
   if (!checkedToday && outcome?.deviceCheckedIn !== true) return;
   const row = traeAccountRows.find((entry) => entry.id === id && entry.region === region);
-  if (row === undefined) return;
+  if (row?.loginSource !== "desktop") return;
   // `statusDocument` serves this cache, not a fresh probe: without the write
   // the card kept the pre-claim badge after a successful claim, and the next
   // click was refused as already collected.
@@ -6464,7 +6382,7 @@ async function traeClaimOne(id, region) {
   const found = await discoverSourceCredentials("trae", [region]);
   if (!stillLoaded(generation)) throw panelError("the plugin stopped during check-in", "STOPPED");
   const credential = found.credentials.find(
-    (entry) => traeAccountId(entry) === id,
+    (entry) => entry.source === "desktop" && traeAccountId(entry) === id,
   );
   if (credential === undefined) throw panelError("unknown Trae account", "NOT_FOUND");
   const desktopCandidates = traeStorageCandidates().filter((entry) => entry.source === "desktop");

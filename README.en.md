@@ -47,11 +47,11 @@ Requires PI-Desktop 0.16.0 or later for the renderer extension used by the compo
 
 In PI-Desktop 0.22 or later, press `Alt+Space` to open the launcher, or run `WTQ Pool: Open panel` from the command palette (command ID: `wtqpool.open`).
 
-Sign in to WorkBuddy, Trae or Qoder, then select **Detect accounts again** in the panel. WorkBuddy supports multiple sign-ins; domestic Trae reads Trae CN and TRAE SOLO CN separately. Each Qoder installation and the international WorkBuddy edition retain one sign-in. Signing in to another account replaces the current one.
+Sign in to WorkBuddy, Trae or Qoder, then select **Detect accounts again** in the panel. WorkBuddy supports multiple sign-ins. In China, sign in to Trae CN or TRAE SOLO CN. Each account appears once. Enterprise Flagship users can also use a Trae CLI sign-in to access models. Each Qoder installation and the international WorkBuddy edition retain one sign-in. Signing in to another account replaces the current one.
 
 WorkBuddy 5.6+ `$wbEncrypted` sign-ins require a key from the local WorkBuddy installation. On Windows, the plugin uses a signed executable with a supported public key on a fixed local drive; elevated processes skip decryption. On macOS, it runs the local app to read the key without verifying its signature; root processes on macOS and Linux also skip decryption. Use a trusted installation.
 
-The panel provides the account pool, models, connection check and growth centre. Each model group publishes up to 64 models. Automatic check-in supports WorkBuddy and domestic Trae, is off by default, runs at 09:00 Beijing time and can be changed in the panel. Check-in and WorkBuddy **Run now** may use make-up cards or lottery draws. **Refresh now** renews plugin-managed sign-ins issued at least six hours ago or expiring within five minutes; the desktop app renews sign-ins it manages.
+The panel provides the account pool, models, connection check and growth centre. Each model group publishes up to 64 models. Automatic check-in supports WorkBuddy and domestic Trae desktop accounts, is off by default, runs at 09:00 Beijing time and can be changed in the panel. Check-in and WorkBuddy **Run now** may use make-up cards or lottery draws. **Refresh now** renews plugin-managed sign-ins issued at least six hours ago or expiring within five minutes; the desktop app renews sign-ins it manages.
 
 ### Add an account
 

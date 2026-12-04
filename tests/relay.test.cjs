@@ -22,15 +22,6 @@ function failingSource(failure, opening) {
   return { stream, state }
 }
 
-/**
- * Upstream frames with no client-visible output still keep the client's
- * connection alive.
- *
- * Trae's queue and progress events and Qoder's acknowledgements were decoded
- * and dropped. The upstream stayed busy and the watchdog kept the request
- * open, but the downstream socket received no bytes at all until the first
- * token, so a client with an idle read timeout gave up on a healthy turn.
- */
 test('queue and progress frames keep the downstream stream alive', async () => {
   const { bridgeTraeStream } = require('../lib/trae-shim')
   const { bridgeQoderStream } = require('../lib/qoder-shim')
@@ -50,16 +41,6 @@ test('queue and progress frames keep the downstream stream alive', async () => {
   }
 })
 
-/**
- * The in-band error frame never carries a credential.
- *
- * A stream that has already sent its 200 cannot change the status, so a failure
- * after the first output is reported as an error frame inside the stream. That
- * frame is the one path a stream error's text takes to the client without
- * passing through `writeOpenAIError`, and an upstream that quotes the request it
- * was sent puts a live token in the text. A caller reading a failed stream is
- * exactly the reader who pastes it into a bug report.
- */
 test('an in-band stream error never carries a credential', async () => {
   const { bridgeTraeStream } = require('../lib/trae-shim')
   const { bridgeQoderStream } = require('../lib/qoder-shim')
@@ -96,14 +77,6 @@ test('an in-band stream error never carries a credential', async () => {
   }
 })
 
-/**
- * A bridge that stops early releases the upstream it was reading.
- *
- * A caller that hangs up, and a decoder that gives up on an unterminated line,
- * both leave the bridge with a reader nobody will drain. Holding it keeps the
- * upstream socket open until its own idle timeout - once per turn, on a pool
- * whose whole purpose is the number of concurrent turns.
- */
 test('a bridge that stops early releases its upstream reader', async () => {
   const { bridgeTraeStream } = require('../lib/trae-shim')
   const { bridgeQoderStream } = require('../lib/qoder-shim')
@@ -142,16 +115,6 @@ test('a bridge that stops early releases its upstream reader', async () => {
   }
 })
 
-/**
- * A bridge that ran to completion still releases its upstream.
- *
- * The release has to sit in a `finally`: a stream that reaches EOF closes its
- * controller instead of erroring, so that exit never runs the catch, and with
- * the cancel in the catch the upstream reader stayed locked for every normal
- * turn - the case the other two tests miss, because they all end in a hang-up
- * or a decode failure. A source that closed itself never runs its own `cancel`,
- * so the lock is the observable here, not the source's callback.
- */
 test('a bridge that finishes normally releases its upstream reader', async () => {
   const { bridgeTraeStream } = require('../lib/trae-shim')
   const { bridgeQoderStream } = require('../lib/qoder-shim')
@@ -182,14 +145,6 @@ test('a bridge that finishes normally releases its upstream reader', async () =>
   }
 })
 
-/**
- * A Trae failure frame never carries a credential to the client.
- *
- * `describeTraeFailure` assembles the text that the in-band frame sends
- * verbatim, so it is a second way out of the redaction that the catch-side
- * fix does not cover: Trae's own error frame quotes the request it was sent,
- * and `extra` is an opaque diagnostic object whose shape the vendor may change.
- */
 test('a Trae failure frame is redacted before it leaves the gateway', () => {
   const { describeTraeFailure } = require('../lib/trae-shim')
   const secret = 'abcDEF123+/=ghiJKL456.mnoPQR789'
@@ -204,16 +159,6 @@ test('a Trae failure frame is redacted before it leaves the gateway', () => {
   }
 })
 
-/**
- * A peek that fails releases the upstream reader.
- *
- * `openTraeResponse`/`openQoderResponse` read ahead to learn whether the
- * upstream will fail before it starts producing. When that read itself throws -
- * a reset mid-peek, or the decoder's own over-long-line guard - a reader left
- * holding the connection kept the upstream socket open after the caller had
- * already been answered, once per turn, for a pool whose whole purpose is the
- * number of concurrent turns.
- */
 test('a peek that fails releases the upstream reader', async () => {
   const { openTraeResponse } = require('../lib/trae-shim')
   const { openQoderResponse } = require('../lib/qoder-shim')
@@ -238,14 +183,7 @@ test('a peek that fails releases the upstream reader', async () => {
     assert.equal(closed, true, `${name}: a peek the decoder gave up on must release the reader`)
   }
 })
-/**
- * A non-2xx answer whose body is cut off still carries its real status.
- *
- * Both vendors answer a refusal with a body the connection then drops before
- * handler that let the rejection decide the status reported a transport failure
- * instead of the rate limit the upstream had actually named - so a throttled
- * account was never rotated off, and every later turn met the same wall.
- */
+
 test('a truncated refusal body keeps the status the upstream chose', async () => {
   const { openTraeResponse } = require('../lib/trae-shim')
   const { openQoderResponse } = require('../lib/qoder-shim')
@@ -262,21 +200,6 @@ test('a truncated refusal body keeps the status the upstream chose', async () =>
   }
 })
 
-/**
- * A refusal body that never ends is abandoned, not waited out.
- *
- * The Trae relay read its refusals with `response.text()`, which has no bound at
- * all: an upstream that answers 401 and then holds the socket open kept that
- * attempt (and the account's rotation budget) for as long as the peer felt like
- * holding it, and the 1024-byte preview was cut only after the whole body had
- * arrived. Qoder's relay already read its refusals through `readErrorBody`; the
- * Trae path now does too, and this pins the bound with a surface that never
- * closes instead of an upstream that happens to.
- *
- * The echoed credential matters as much: a refusal body quotes the header the
- * request was sent with, and this response is read by paths other than the
- * gateway's own error writer.
- */
 test('an endless refusal body is bounded and its echo is redacted', async () => {
   const { openTraeResponse } = require('../lib/trae-shim')
   const secret = 'abcdef1234567890'
@@ -300,16 +223,6 @@ test('an endless refusal body is bounded and its echo is redacted', async () => 
   assert.equal(cancelled, true, 'the abandoned body must be cancelled, or its socket stays open')
 })
 
-/**
- * A login-expired frame buried under a details object still reads as one.
- *
- * Qoder nests the real message below `details`/`error`. Unwrapping walked into
- * that object and replaced the message with a dump of it, so a frame saying
- * `Login expired` described itself as `{"reqId":1}`, the sign-in-expired branch
- * stopped matching, and the turn answered 502 instead of 401 - the client was
- * never told to re-authenticate, and the user re-ran the same request against
- * the same dead sign-in.
- */
 test('a Qoder failure nested under details keeps the message a user can act on', () => {
   const { unwrapFailure } = require('../lib/qoder-sse')
   const nested = unwrapFailure({ errorCode: '10605', message: 'Login expired', details: { reqId: 1 } })
@@ -340,16 +253,6 @@ test('a Qoder retry hint is read from wherever the frame carries it', () => {
   assert.equal(retryAfterSecondsOf({ message: 'no hint here' }), 0)
 })
 
-
-/**
- * An acknowledgement frame is not a refusal, whatever words it carries.
- *
- * `{"code":0}` and `{"code":200}` are how Qoder acks a container it accepted.
- * Clearing the code while keeping the `message` as the detail left
- * `{"code":0,"message":"success"}` looking like a named failure: a healthy turn
- * answered 502 with the word "success", and a mid-stream ack truncated the
- * answer by turning the frame into an error chunk.
- */
 test('a Qoder acknowledgement frame with words is not a refusal', () => {
   const { decodeQoderFrame } = require('../lib/qoder-sse')
   for (const frame of ['{"code":0,"message":"success"}', '{"code":200,"message":"ok"}', '{"code":"0","message":"ok"}']) {
@@ -360,16 +263,6 @@ test('a Qoder acknowledgement frame with words is not a refusal', () => {
   assert.equal(decodeQoderFrame('{"errorCode":"10605","message":"Login expired"}').type, 'failure')
 })
 
-/**
- * A refusal on the envelope survives the frame's `body` wrapper.
- *
- * Qoder wraps the answer one level down in `body`, and puts the refusal beside
- * that wrapper rather than inside it. Reading only the inner object dropped
- * `errorCode`/`code`, so `{"body":{"choices":[]},"code":401,"message":"Login
- * expired"}` reached the decoder as a nameless object: the turn answered 200
- * with an empty stream, never rotated to another account, and the client was
- * never told to sign in again.
- */
 test('a Qoder refusal beside a body wrapper still counts', () => {
   const { decodeQoderFrame } = require('../lib/qoder-sse')
   const stringBody = decodeQoderFrame('{"body":"{\\"choices\\":[]}","errorCode":"105","message":"TOKEN_EXPIRE"}')
@@ -382,14 +275,7 @@ test('a Qoder refusal beside a body wrapper still counts', () => {
   // The wrapper's content still wins when the envelope carries no refusal.
   assert.equal(decodeQoderFrame('{"body":"{\\"choices\\":[{\\"delta\\":{\\"content\\":\\"hi\\"}}]}"}').type, 'chunk')
 })
-/**
- * A turn cut off by the output budget is still reported as truncated.
- *
- * Both bridges answered `tool_calls` whenever the turn had emitted one, so an
- * upstream `length` disappeared: the client read a truncated reply as a finished
- * one and acted on tool arguments that were themselves cut off. Only the verdict
- * that carries nothing of its own may be replaced.
- */
+
 test('a truncated tool-call turn keeps the upstream finish_reason', async () => {
   const { bridgeQoderStream } = require('../lib/qoder-shim')
   const { bridgeTraeStream } = require('../lib/trae-shim')

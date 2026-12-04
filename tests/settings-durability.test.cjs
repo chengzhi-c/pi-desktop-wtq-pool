@@ -502,20 +502,6 @@ test('a settings event whose gateway reconcile crosses activations is not report
   }
 })
 
-/**
- * A failed settings read must not be answered with an empty document.
- *
- * The host RPC is a separate process, so it fails for reasons that have nothing
- * to do with the user's file - a restart, a busy host, a timed-out call. The old
- * code turned that failure into `{}` and assigned it over this process's copy of
- * the document. The panel's save helpers spread that copy before writing the one
- * key they are responsible for, so the very next click made the loss permanent:
- * switched-off accounts came back, removed accounts returned to the pool, credit
- * floors and the saved model selection were gone.
- *
- * Asserted through the write the panel performs, because "the copy is still
- * there" only matters if it survives into the file the user's next click writes.
- */
 test('a failed settings read keeps the last known document instead of wiping it', async () => {
   const entry = loadEntry({
     settings: {
@@ -553,16 +539,6 @@ test('a failed settings read keeps the last known document instead of wiping it'
   }
 })
 
-/**
- * A host edit that raced a local save is re-read, not dropped with the stale
- * event payload.
- *
- * PI announces the host's stored document, and an announcement already in
- * flight when this process saves carries the pre-save copy. Dropping it left
- * the host's own edit - a cooldown changed while the save was open - unapplied
- * until something else re-read the file. The host's copy after the save is the
- * merge of both, so re-reading is the answer that keeps each side's change.
- */
 test('a host edit that raced a local save is re-read, not dropped', async () => {
   const entry = loadEntry({ settings: { sourceTrae: false, cooldownSeconds: 60 } })
   try {
@@ -599,15 +575,6 @@ test('a host edit that raced a local save is re-read, not dropped', async () => 
   }
 })
 
-/**
- * A save from a partial roster keeps what the page could not show.
- *
- * The panel cannot display a model the current roster read did not list, so it
- * cannot offer to keep or drop it. Treating its absence from the payload as a
- * deliberate removal wiped that model's tick and edits whenever the static
- * fallback stood in for a live list, or a source directory answered with fewer
- * rows than it would carry later.
- */
 test('a save from a partial roster keeps the models the page did not show', async () => {
   const entry = loadEntry({
     settings: {
@@ -783,16 +750,6 @@ test('a legacy context budget that no save could produce is refused', () => {
   }
 })
 
-/**
- * An expiry past `Date`'s range must not fail the whole panel document.
- *
- * `xd.state` formats each row's expiry with `toISOString()`, which throws for a
- * timestamp outside `Date`'s range. A hand-edited or upstream-garbled sentinel
- * (1e15, 1e16) is exactly that, and one bad row would take the entire panel down
- * instead of the one field - so the user could not even reach the switch that
- * would fix it. An expiry that absurd is also not a date: it has to read as
- * "no expiry" so the pool keeps refreshing the token.
- */
 test('an absurd stored expiry cannot fail the panel document', () => {
   const entry = loadEntry()
   try {
@@ -883,16 +840,6 @@ test('a check-in whose program is off is skipped, not claimed', async () => {
   }
 })
 
-/**
- * A Trae model's credit rate has to reach the panel, not stop at the parser.
- *
- * The directory states each model's effective (post-discount) rate and the
- * client already parsed it, but the pool's own model view never carried it
- * across - so a Trae row showed no cost while the IDE showed 0.79x for the same
- * model, and `xp`-style cost comparisons between the two sources were impossible.
- * The rate is the observable here: what the panel's cost chip reads, and what
- * the declaration names the model by.
- */
 test('a Trae model that states a credit rate carries it to the panel', () => {
   const entry = loadEntry()
   try {
@@ -936,13 +883,18 @@ test('the account watcher runs only while WorkBuddy has an enabled region', () =
   }
 })
 
-test('thinking defaults and request support reach source declarations', () => {
+test('source declarations retain provider IDs, thinking defaults and request support', () => {
   const entry = loadEntry()
   try {
+    const ids = entry.read(`[
+      descriptorFor('cn'), descriptorFor('global'), descriptorForTrae('cn'), descriptorForTrae('ai'),
+      descriptorForQoder('cn'), descriptorForQoder('global'),
+    ].map(row => row.id)`)
+    assert.deepEqual(Array.from(ids), ['wtqpool-cn', 'wtqpool-global', 'wtqpool-trae-cn', 'wtqpool-trae-ai', 'wtqpool-qoder-cn', 'wtqpool-qoder-global'])
     entry.read('settings = ' + JSON.stringify({
       modelSelection: {
-        'trae:cn': { overrides: { 'kimi-k3': { defaultThinkingLevel: 'high' } } },
-        'qoder:cn': { overrides: { gmodel: { defaultThinkingLevel: 'max' } } },
+        'trae:cn': { overrides: { 'kimi-k3': { thinkingLevels: ['high', 'low'], defaultThinkingLevel: 'high' } } },
+        'qoder:cn': { overrides: { gmodel: { thinkingLevels: ['max'], defaultThinkingLevel: 'max' } } },
       },
     }))
     entry.read('runtimes.set("cn", { catalog: { visible: () => ['
@@ -959,6 +911,7 @@ test('thinking defaults and request support reach source declarations', () => {
       + ' reasoning: { supported: ["off", "low", "high"], defaultEffort: "low" } }'
       + '] } })')
     const trae = entry.read('traeDeclarationModels("cn")')
+    assert.deepEqual(Array.from(trae[0].thinkingLevels), ['low', 'high'])
     assert.equal(trae[0].defaultThinkingLevel, 'high',
       'the Trae default the panel saved must be the one the host applies')
     assert.equal(trae[0].supportsReasoningEffort, true)
@@ -968,9 +921,13 @@ test('thinking defaults and request support reach source declarations', () => {
       + ' supportsImages: true, effortLevels: ["low", "high", "max"], defaultEffort: "high", alwaysThinking: true }'
       + '] } })')
     const qoder = entry.read('qoderDeclarationModels("cn")')
+    assert.deepEqual(Array.from(qoder[0].thinkingLevels), ['max'])
     assert.equal(qoder[0].defaultThinkingLevel, 'max',
       'and the Qoder default must reach its declaration too')
     assert.equal(qoder[0].supportsReasoningEffort, true)
+    entry.read('settings = {}')
+    assert.equal(entry.read('traeDeclarationModels("cn")[0].defaultThinkingLevel'), 'low')
+    assert.equal(entry.read('qoderDeclarationModels("cn")[0].defaultThinkingLevel'), 'high')
   } finally {
     entry.cleanup()
   }
@@ -1001,15 +958,6 @@ test('a Trae helper slot with a variant suffix is not offered as a model', () =>
   }
 })
 
-/**
- * Two dictionary writes in flight at once both survive.
- *
- * A dictionary-shaped setting is read as a whole, edited and written back as a
- * whole. The panel's channels used to do that read before they wrote, so two
- * overlapping calls had the second overwrite the first with the stale copy it
- * had read, and the panel answered success for a change that was already gone.
- * The write queue makes the read part of the same serialised step.
- */
 test('two overlapping dictionary writes both survive', async () => {
   const entry = loadEntry({ settings: { creditReserves: {} } })
   try {
@@ -1025,13 +973,6 @@ test('two overlapping dictionary writes both survive', async () => {
   } finally { entry.cleanup() }
 })
 
-/**
- * A write picks up what the host stored while it was waiting in the queue.
- *
- * The host's own settings dialog writes the same document the panel does. A
- * queued write that re-reads before it edits keeps that edit; one that trusted
- * the copy it read when the click happened would write it back out.
- */
 test('a queued write sees the edit the host made while it waited', async () => {
   const entry = loadEntry({ settings: { creditReserves: { 'account-a': 5 } } })
   try {
@@ -1107,7 +1048,6 @@ test('refreshing disabled WorkBuddy regions does not discover or archive sign-in
     })
   }
 })
-
 
 test('service start releases the listening WorkBuddy gateway when settings changed to disabled', async (t) => {
   const net = require('node:net')

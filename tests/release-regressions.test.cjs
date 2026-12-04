@@ -149,16 +149,6 @@ test('a partial startup drops the row of a Qoder gateway that has answered', () 
   assert.deepEqual(Array.from(writes[0], row => row.id), ['wtqpool-cn'])
 })
 
-/**
- * What "warming" means, decided by the real function rather than a stub of it.
- *
- * The two cases above pin `syncDeclaration` against a `warmingGatewayIds` they
- * provide themselves, so neither of them says which runtimes count as warming.
- * This one runs the shipped function over a fake runtime map: a runtime that is
- * still connecting has not landed its roster yet, so its row is worth
- * republishing; a runtime that has settled signed out has answered, and its row
- * is a stale model list for as long as the source stays switched on.
- */
 test('a runtime still connecting is warming and a settled signed-out one is not', () => {
   const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
   const fn = source.match(/^function warmingGatewayIds\(\) \{[^]*?^\}/m)[0]
@@ -259,18 +249,6 @@ test('a gateway that could not bind is reported as address drift', () => {
     'once the host holds the row, a gateway with no shim is drift')
 })
 
-/**
- * A Trae or Qoder gateway that never bound is drift and a failed check, not health.
- *
- * The WorkBuddy half recorded its failed starts in `gatewayStartFailures` and the
- * Trae/Qoder half recorded nothing, so a start that lost the port race read as
- * "still warming": the saved roster was republished against a port nothing was
- * listening on, `addressDrift` walked the gateways that existed and found none to
- * complain about, the doctor pushed no finding at all and reported PASS, and the
- * panel showed the region with no endpoint line. Both READMEs promise the
- * opposite - "its model group is dropped, the connection check reports the
- * reason" - so this is the test that keeps the promise true.
- */
 test('a Trae or Qoder gateway that could not start is drift, not health', () => {
   const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
   const fn = source.match(/^function addressDrift\(\) \{[^]*?^\}/m)[0]
@@ -306,13 +284,6 @@ test('a Trae or Qoder gateway that could not start is drift, not health', () => 
     'a region whose start failed must not be republished from its saved roster')
 })
 
-/**
- * The start that failed is the thing that records the failure.
- *
- * The other tests drive `sourceStartFailures` directly, so deleting the `set` in
- * the catch left every one of them green while the feature was dead again. This
- * drives the reconcile pass itself with a gateway that refuses to start.
- */
 test('a Trae start that throws is recorded before the pass returns', async () => {
   const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
   const fn = source.match(/^async function reconcileSourceGateways\(source\) \{[^]*?^\}/m)[0]
@@ -389,14 +360,6 @@ test('overlapping source reconciles share one gateway start', async () => {
     'the loser must not record an EADDRINUSE against the healthy gateway')
 })
 
-/**
- * The doctor names a failed Trae or Qoder start instead of passing the session.
- *
- * The report is the only surface a user checks when a model group stops
- * answering, and it iterated the gateways that existed, so the one case that
- * matters - a gateway with nothing behind it - produced no finding and
- * `findings.every(f => f.ok)` came out true.
- */
 test('the connection check names a Trae or Qoder start that failed', () => {  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
   const block = source.match(/for \(const \[source, gateways, idByRegion, nameByRegion\] of \[[^]*?^  \}/m)
   assert.ok(block !== null, 'the Trae/Qoder finding loop must exist to be checked')
@@ -524,7 +487,6 @@ test('PI counts the host label of another provider as a colliding chip text', as
     'a ready host model is registered even when the activation manifest is older')
 })
 
-
 test('WorkBuddy composer starts a background probe for cold credits without a panel open', async () => {
   const entry = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
   const fn = entry.match(/^function composerPoints\(args\) \{[^]*?^\}/m)[0]
@@ -635,13 +597,6 @@ test('PI manual credit refresh restarts polling from the fresh answer', async ()
   assert.equal(restarted, 1, 'a manual read must not leave unread credits on the slow timer')
 })
 
-/**
- * A failing model roster is retried a bounded number of times per gateway.
- *
- * The previous chain re-armed itself every retry, and each retry triggered a
- * refresh pass whose failures started the chain from attempt one again. A
- * gateway stuck on a bad sign-in therefore retried without end.
- */
 test('A failing model roster retries per gateway and stops at the attempt cap', () => {
   const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
   const body = source.match(/^function scheduleModelRetries\(runtime\) \{[^]*?^}/m)[0]

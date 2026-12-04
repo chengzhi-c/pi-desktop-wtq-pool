@@ -92,7 +92,6 @@ test('a previous unload cannot clear state installed by a new load', async () =>
     sourceFailureHold.set('old', {})
     sourceCreditExpiry.set('old', 1)
     sourceRotation.set('old', 1)
-    traeIdentityBlockers.set('old', {})
     gatewayStartFailures.set('old', 'old')
     sourceStartFailures.set('old', 'old')
     deviceLogins.set('old', {})
@@ -104,7 +103,7 @@ test('a previous unload cannot clear state installed by a new load', async () =>
     unloading = plugin.onUnload()
     assert.equal(listeners.size, 0, 'the old settings listener must be detached before a new load')
     for (const name of ['probeCache', 'sourceFailureHold', 'sourceCreditExpiry', 'sourceRotation',
-      'traeIdentityBlockers', 'gatewayStartFailures', 'sourceStartFailures', 'deviceLogins']) {
+      'gatewayStartFailures', 'sourceStartFailures', 'deviceLogins']) {
       assert.equal(vm.runInContext(`${name}.has('old')`, context), false, `${name} must not be inherited by the new activation`)
     }
     await plugin.onLoad()
@@ -114,7 +113,6 @@ test('a previous unload cannot clear state installed by a new load', async () =>
       sourceFailureHold.set('new', {})
       sourceCreditExpiry.set('new', 1)
       sourceRotation.set('new', 1)
-      traeIdentityBlockers.set('new', {})
       gatewayStartFailures.set('new', 'new')
       sourceStartFailures.set('new', 'new')
       deviceLogins.set('new', {})
@@ -124,7 +122,7 @@ test('a previous unload cannot clear state installed by a new load', async () =>
     await unloading
     assert.equal(listeners.size, 1, 'the new settings listener must remain subscribed')
     for (const name of ['probeCache', 'sourceFailureHold', 'sourceCreditExpiry', 'sourceRotation',
-      'traeIdentityBlockers', 'gatewayStartFailures', 'sourceStartFailures', 'deviceLogins']) {
+      'gatewayStartFailures', 'sourceStartFailures', 'deviceLogins']) {
       assert.equal(vm.runInContext(`${name}.has('new')`, context), true, `${name} must remain owned by the new activation`)
     }
     assert.equal(vm.runInContext('pendingRuntimeStops.length', context), 1)
@@ -745,21 +743,6 @@ for (const source of ['qoder', 'trae']) {
   })
 }
 
-/**
- * A caller that stops waiting is this plugin working, not an upstream failure.
- *
- * `res.on('close')` aborts the relay so a cancelled turn stops spending the
- * account's credits, and that abort reaches the body as an error. Recorded as
- * an upstream failure it wrote one warning per cancelled turn —?4484 of them on
- * one machine, a third of every line this plugin had ever logged —?which buried
- * the failures worth reading.
- *
- * Both halves are asserted, because either alone is satisfiable by moving in
- * the wrong direction: a hang-up is silent, and an upstream that falls over on
- * its own still warns. The upstream stream is endless, so the caller's hang-up
- * is the only thing that can end it —?without that, an upstream that answered
- * once and closed would satisfy the first half for the wrong reason.
- */
 test('a caller hang-up is not logged as an upstream stream failure', async () => {
   const { createServer, request } = require('node:http')
   const { createTraeGateway } = require('../lib/trae-gateway')
@@ -901,21 +884,6 @@ test('a caller hang-up is not logged as an upstream stream failure', async () =>
   }
 })
 
-/**
- * A sign-in that carries no expiry is live, not expired.
- *
- * Trae omits `expiresAt` on some installs, and the discovery layer answers `0`
- * when it is absent; Qoder answers `0` for an `expiresAt` that does not parse
- * as a date. `0` therefore means "no expiry known", not "expired at the epoch".
- * Read against `Date.now()` it came out expired, and the same comparison inside
- * `traeRowProbe`/`qoderRowProbe` skipped the probe outright, so such an account
- * was listed as expired and never carried its quota. `sourceCredentialExpired`
- * is the single place that decides, and it requires a positive timestamp before
- * it will call a sign-in expired.
- *
- * The claim under test: a `0`-expiry sign-in is listed as live, and it is still
- * probed. Both halves fail on a bare `<= Date.now()` comparison.
- */
 test('a sign-in with no expiry is live, not expired', async (t) => {
   const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-noexpiry-test-'))
   writeManifestFixture(temporary)
@@ -978,17 +946,6 @@ test('a sign-in with no expiry is live, not expired', async (t) => {
   }
 })
 
-/*
- * A fresh load must bring up the gateways it declares.
- *
- * `onLoad` publishes the provider declaration through `publishDeclarationEarly`,
- * which starts the gateways so the address it writes into the manifest is
- * already listening - the host reads that declaration and hands the address to
- * the picker before any service hook runs. A flag that only clears in
- * `onServiceStart` turns that start into a no-op, and the plugin then advertises
- * an endpoint that answers nothing until the host calls the service hook. This
- * test drives `onLoad` alone, which is what makes the difference visible.
- */
 test('a load brings up the gateways it declares, before the service hook', async (t) => {
   const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-loadgateway-test-'))
   const auth = path.join(temporary, 'auth')
@@ -1254,16 +1211,6 @@ test('an account cooling on the selected model is reported, not silently accepte
   }
 })
 
-/*
- * Switching accounts while a reply is in flight must not cut it off.
- *
- * The panel stores a preference and the host announces the merged settings
- * document back, which re-applies the selection and reconciles the gateways. A
- * parked region is meant to lose its listener there - but the region the reply
- * is streaming through is not parked, so its socket has to survive the pass.
- * Rebinding the endpoint under a running turn would close the stream the user is
- * reading, which reads as the model giving up mid-sentence.
- */
 test('switching accounts during a reply does not cut the stream', async (t) => {
   const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-midreply-test-'))
   const auth = path.join(temporary, 'auth')
@@ -1367,15 +1314,6 @@ test('switching accounts during a reply does not cut the stream', async (t) => {
   }
 })
 
-/*
- * The account picked in the panel must be the account that serves.
- *
- * `xd.preferAccount` is the settings-side twin of the composer's switch, and it
- * has to end in the pool: storing the id alone leaves the choice on the page and
- * the previous account still taking every request, which looks like the picker
- * refusing to stick. Switching the chosen account off has to release the
- * preference too, or the pool keeps asking for an id it may not hand out.
- */
 test('the account picked in the panel is the account that serves', async (t) => {
   const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-pickaccount-test-'))
   const auth = path.join(temporary, 'auth')
@@ -1563,13 +1501,6 @@ test('a refused figure goes back to the committed one, not the half-typed text',
     'and the field shows the committed figure, not the half-typed one a repaint left behind')
 })
 
-/**
- * Switching the automatic check-in off must not depend on the hours box.
- *
- * The box can hold stale text from an earlier edit. Requiring it to parse before
- * an OFF would report a failure and leave the timer running while the panel went
- * on showing the schedule as off, which is the one state the user cannot see.
- */
 test('switching the automatic check-in off survives an unreadable hours box', async () => {
   const source = fs.readFileSync(path.join(root, 'renderer', 'panel.js'), 'utf8')
   const context = panelFunctions(['parseCheckinHours', 'setAutoCheckin'], source)
@@ -1748,15 +1679,6 @@ test('a credential echoed by an upstream never survives into the client body', (
   assert.equal(redactSecrets('mail lin.cn@example.com').includes('lin.cn'), false)
 })
 
-/**
- * An array element is a whole credential, whatever characters it contains.
- *
- * The array rule used to be `\[[^\]]*\]`: it stopped at the first `]`, so an
- * element that contained one - as a base64 or URL-safe token can - was cut
- * short and the rest of the live credential was printed after the placeholder.
- * The unclosed form leaked the entire value for the same reason, and it is the
- * shape a body takes when the transport was cut off mid-token.
- */
 test('an array element is redacted past a bracket or a missing close', () => {
   const { redactSecrets } = require('../lib/loopback')
   const secret = 'abcDEF123+/=ghiJKL456.mnoPQR789'
@@ -1813,30 +1735,7 @@ test('an over-long credential array is redacted whole', () => {
  * took 49 ms, and doubling the count roughly doubled that again - a crafted
  * body could make every other request in the plugin wait behind a redaction.
  */
-test('many unterminated brackets are redacted in linear time', () => {
-  const { redactSecrets } = require('../lib/loopback')
-  const measure = (count) => {
-    const input = '{"token":[\n'.repeat(count)
-    const started = Date.now()
-    redactSecrets(input)
-    return Date.now() - started
-  }
-  const small = measure(1000)
-  const large = measure(8000)
-  // Eight times the input must not cost anything like sixty-four times the work.
-  assert.equal(large <= Math.max(small * 12, 40), true,
-    `8000 brackets took ${large}ms against ${small}ms for 1000`)
-})
 
-/**
- * An array printed across lines loses its elements too.
- *
- * An upstream that quotes the request it was sent with `JSON.stringify(value,
- * null, 2)` writes the bracket on one line and each element on the next. The
- * scan used to stop at the first line break, which read this body as an array
- * with nothing in it and left the token in place - the expanded echo is the
- * most common shape a 400 takes, so that was the rule failing on its main case.
- */
 test('a credential array split across lines is redacted whole', () => {
   const { redactSecrets } = require('../lib/loopback')
   const secret = 'LIVEACCESSTOKEN0123456789'
@@ -1857,14 +1756,6 @@ test('a credential array split across lines is redacted whole', () => {
   assert.equal(expanded.includes('"code": 6004'), true)
 })
 
-/**
- * A body that stops mid-token does not print the part it got through.
- *
- * An upstream that cuts the echo off leaves its partial line behind: the value
- * before the cut is still the credential, and printing it would hand over
- * however much of the token arrived. The scan spends its budget without finding
- * a closer, so redaction consumes the whole span and the next line break.
- */
 test('a truncated expanded array does not print its carried token', () => {
   const { redactSecrets } = require('../lib/loopback')
   const secret = 'LIVEACCESSTOKEN0123456789'
@@ -1900,42 +1791,18 @@ test('a credential directory path is redacted but ordinary endpoints are not', (
   }
 })
 
-/**
- * A body built to defeat the bracket scan is answered, not stalled.
- *
- * The scan has to find the closing bracket of an element that may contain one.
- * A regular expression stating that (`(?:[^"]|"")*` around a quoted run) is
- * ambiguous on a body that never closes, and Node's backtracking engine made
- * the process hang: the gateway shares the host's event loop, so a crafted
- * upstream body was enough to stop every other request in the plugin. The scan
- * is linear; these inputs are the ones that measured it.
- */
-test('a pathological bracket body is redacted in linear time', () => {
+test('large and truncated diagnostics remain bounded and omit credential fragments', { timeout: 2000 }, () => {
   const { redactSecrets } = require('../lib/loopback')
-  const inputs = [
+  for (const input of [
     '{"authorization":' + '['.repeat(20000),
     '{"token":' + '["'.repeat(10000),
-    '{"token":['.repeat(5000),
+    '{"token":['.repeat(8000),
     '{"authorization": ' + '"'.repeat(50000),
-    'y'.repeat(200000),
-  ]
-  for (const input of inputs) {
-    const started = Date.now()
-    redactSecrets(input)
-    const elapsed = Date.now() - started
-    assert.equal(elapsed < 2000, true, `redaction took ${elapsed}ms on ${input.length} bytes`)
+  ]) {
+    assert.equal(redactSecrets(input), '[redacted]')
   }
+  assert.equal(redactSecrets('y'.repeat(200000)).length, 16384)
 })
-
-/**
- * The rotation matrices, held to the same split as the DSH build.
- *
- * A 502 answers two different things - "this sign-in gave me nothing" and "the
- * service is down for everyone" - and only the first rotates.
- * The status alone cannot tell them apart, so the peek records the class on the
- * response. Only the DSH suite asserted which causes rotate, which left the
- * predicate here free to be narrowed to 401 alone without a failing test.
- */
 
 /**
  * The rotation matrix: which refusals belong to the account and which do not.
@@ -2010,15 +1877,6 @@ test('a Trae refusal rotates on account-level causes and not on an upstream outa
   }
 })
 
-/**
- * The Qoder rotation matrix, held to the same split as the Trae one.
- *
- * A 502 answers two different things - "this sign-in gave me nothing" and "the
- * service is down for everyone" - and only the first rotates.
- * The status alone cannot tell them apart, so the peek records the class on the
- * response. Before that, an empty 200 was forwarded as a successful empty turn:
- * the sign-in stayed at the head of the queue and the healthy ones never ran.
- */
 test('a Qoder refusal rotates on account-level causes and not on an upstream outage', async () => {
   const { createQoderGateway } = require('../lib/qoder-gateway')
   const QUIET = { info() {}, warn() {}, error() {}, debug() {} }

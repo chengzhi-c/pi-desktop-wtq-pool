@@ -154,15 +154,15 @@ test('a single claim records today on the cached source row', async (t) => {
   })
   await host.plugin.onLoad()
   try {
-    vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
+    vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
     vm.runInContext("markTraeCheckinRow('A-id', 'cn', { outcome: 'claimed' })", host.context)
     assert.equal(vm.runInContext("traeAccountRows[0].checkin.todayCheckedIn", host.context), true,
       'the document the panel reads back has to say the claim happened')
-    vm.runInContext("traeAccountRows = [{ id: 'B-id', label: 'B', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
+    vm.runInContext("traeAccountRows = [{ id: 'B-id', label: 'B', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
     vm.runInContext("markTraeCheckinRow('B-id', 'cn', { outcome: 'skipped', deviceCheckedIn: true })", host.context)
     assert.equal(vm.runInContext("traeAccountRows[0].checkin.deviceCheckedIn", host.context), true,
       'a device-level refusal has to reach the card too')
-    vm.runInContext("traeAccountRows = [{ id: 'C-id', label: 'C', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
+    vm.runInContext("traeAccountRows = [{ id: 'C-id', label: 'C', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
     vm.runInContext("markTraeCheckinRow('C-id', 'cn', { outcome: 'skipped', todayCheckedIn: true })", host.context)
     assert.equal(vm.runInContext("traeAccountRows[0].checkin.todayCheckedIn", host.context), true,
       'a round already collected in the app has to reach the card as collected')
@@ -178,7 +178,7 @@ test('the single claim answer carries the claimed row', async (t) => {
   })
   await host.plugin.onLoad()
   try {
-    vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', checkin: { active: true, todayCheckedIn: false } }]", host.context)
+    vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
     vm.runInContext("traeClaimOne = async () => ({ outcome: 'claimed' })", host.context)
     const answer = await host.plugin.onPanelInvoke('xd.sourceCheckin', { source: 'trae', accountId: 'A-id', region: 'cn' })
     assert.equal(answer.result.outcome, 'claimed')
@@ -352,17 +352,6 @@ test('view tabs move focus with arrow and edge keys without activating another v
   assert.equal(focused.at(-1), tabs[3])
 })
 
-/**
- * The connection report counts the accounts without naming them.
- *
- * `doctor.txt` is the file a user pastes into a bug report, and the panel's check
- * view shows the same text. It listed every sign-in by its display name, which is
- * a nickname and can be an email address, so the one artifact meant to leave the
- * machine carried the user's identities.
- *
- * The claim under test: the accounts row reports how many sign-ins the pool holds,
- * and neither the finding nor the report text carries a display name.
- */
 test('the connection report counts visible and available accounts without naming them', async (t) => {
   const accountName = 'fixture.user@example.com'
   const auth = path.join(fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || require('node:os').tmpdir(), 'wtq-doctor-')), 'auth')
@@ -391,7 +380,12 @@ test('the connection report counts visible and available accounts without naming
   WorkBuddyUpstreamClient.prototype.fetchCheckinStatus = async () => ({ active: false })
   try {
     await host.plugin.onLoad()
+    host.context.pi.plugin.getManifest = () => ({ contributes: { providers: [
+      { id: 'wtqpool-cn', baseUrl: 'http://127.0.0.1:1/v1?key=private-fixture' },
+    ] } })
     const report = await host.plugin.onPanelInvoke('xd.doctor')
+    assert.equal(report.findings.find(row => row.id.endsWith(': published address')).ok, false)
+    assert.doesNotMatch(report.report, /private-fixture/)
     const accounts = report.findings.find((finding) => finding.id === 'accounts')
     assert.equal(accounts.detail, 'Accounts found: 1', 'the row reports the count')
     assert.equal(report.report.includes(accountName), false,

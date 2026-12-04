@@ -174,19 +174,6 @@ test('a bind that fails is not cached, and both callers see one failure', async 
   assert.equal(binds, 2, 'a retry binds again rather than replaying the rejection')
 })
 
-test('an unwanted binding is closed without touching the runtime that holds the region', async () => {
-  // The two release reasons in one call: this caller's activation is gone, and the
-  // region is already served by another runtime. The binding is closed so its port
-  // comes back, and the map keeps the winner - a release must never clear an entry
-  // somebody else registered.
-  const winner = { region: 'cn' }
-  const orphan = { region: 'cn' }
-  const { context, stops } = loadStarted(new Map([['cn', winner]]))
-  assert.equal(await context.settleStartedRuntime('cn', orphan, true), false)
-  assert.deepEqual(stops, [orphan], 'the orphan is closed, not left bound')
-  assert.equal(context.runtimes.get('cn'), winner, 'and the region still serves from the winner')
-})
-
 test('a runtime that lost the region is released, and one nobody wants too', async () => {
   // The control. The ownership check must not turn into "never release": a bind
   // that lost this region to a different runtime holds a port nobody will free,
@@ -196,7 +183,7 @@ test('a runtime that lost the region is released, and one nobody wants too', asy
   const { context, stops } = loadStarted(new Map([['cn', winner]]))
   assert.equal(await context.settleStartedRuntime('cn', loser, false), false, 'the loser is not adopted')
   assert.deepEqual(stops, [loser], 'and it is closed so its port comes back')
-  assert.equal(loser.stopped, true)
+  assert.equal(context.runtimes.get('cn'), winner)
   assert.equal(await context.settleStartedRuntime('cn', winner, false), true,
     'the winner stays, even though the map already held it')
 

@@ -274,15 +274,6 @@ test('a locked tier is not a failure', async (t) => {
   }
 })
 
-/**
- * A growth run started after a service stop still collects.
- *
- * The stop aborts the pass that was in flight. The run that starts afterwards is
- * a different pass and used to inherit that dead signal: every account broke out
- * of its loop on the first check, and the empty result was recorded as a
- * finished run, so the card reported "0 tier(s), +0" for a pass that never
- * asked the upstream anything.
- */
 test('a growth run started after a service stop still collects', async (t) => {
   const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-growth-'))
   const { plugin, spent, service } = await loadPlugin(t, temporary, {
@@ -301,22 +292,7 @@ test('a growth run started after a service stop still collects', async (t) => {
     fs.rmSync(temporary, { recursive: true, force: true })
   }
 })
-/**
- * A run that outlived its activation cannot un-guard the one that replaced it.
- *
- * The reload resets the flag so the new activation can start a pass. The stale
- * run is still walking its accounts and only stops at its next await, so its
- * `finally` used to clear the flag the NEW run was holding - and a third click
- * then started a second unpaced pass over the same accounts, which is what the
- * upstream reads as a burst.
- */
-/**
- * A single claim is refused while a growth run is walking the same accounts.
- *
- * The guard used to name only the check-in pass, so one claim could land in the
- * middle of a growth run: two request clusters on one account, and both write
- * today's record.
- */
+
 test('a single claim is refused while a growth run walks the accounts', async (t) => {
   const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'xdpool-growth-'))
   const { plugin } = await loadPlugin(t, temporary, { streak: STREAK, chances: 0 })
@@ -912,14 +888,7 @@ test('the growth watch leaves a pending check-in to its own poll', () => {
   context.renderGrowth()
   assert.equal(timers.length, 0, 'the check-in watch already asks for the same document')
 })
-/**
- * The keep-alive record is on screen even when the pass log is empty.
- *
- * "Refresh now" is a duty with no schedule, so its record is the only proof the
- * button did anything. The log belongs to the check-in pass, which a restart
- * clears while this record survives - and the whole note used to be replaced by
- * "never run" in that state, so a by-hand refresh reported nothing at all.
- */
+
 test('the keep-alive line reports on its own, whatever the pass log says', () => {
   const { context, seen } = panelGrowth(['autoNoteRows', 'keepAliveNoteRow'])
   const record = { at: '2026-10-21T11:02:22.459Z', refreshed: 0, fresh: 6, failed: 0, noToken: 0 }
@@ -940,7 +909,6 @@ test('the keep-alive line reports on its own, whatever the pass log says', () =>
   assert.equal(context.keepAliveNoteRow(record).tone, '', 'a pass that refreshed nothing is not a success')
   assert.equal(context.keepAliveNoteRow(null), null, 'a card with no run yet draws no line')
 })
-
 
 test('one-account growth actions serialize mutations and invalidate their reads', async (t) => {
   const temporary = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'growth-action-'))
