@@ -256,7 +256,8 @@ function ComposerPoints() {
     if (!open || !rootRef.current) return undefined;
     const placePanel = () => {
       const rect = rootRef.current.getBoundingClientRect();
-      const right = Math.max(PANEL_MARGIN, window.innerWidth - rect.right);
+      const right = Math.max(PANEL_MARGIN, Math.min(window.innerWidth - rect.right,
+        window.innerWidth - PANEL_MAX_WIDTH - PANEL_MARGIN));
       // The cap counts the column the right anchor already took, so the box
       // stops at the window's left edge instead of hanging past it. The floor
       // is clamped the same way, so a narrow window shortens the box rather

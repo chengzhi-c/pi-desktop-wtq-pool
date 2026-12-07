@@ -79,8 +79,8 @@ const OPEN_PANEL_COMMAND = "wtqpool.open";
 const REGIONS = ["cn", "global"];
 const PROVIDER_ID_BY_REGION = { cn: "wtqpool-cn", global: "wtqpool-global" };
 const PROVIDER_NAME_BY_REGION = {
-  cn: "WTQ Pool (CN)",
-  global: "WTQ Pool (Global)",
+  cn: "WB CN",
+  global: "WB Intl",
 };
 /** The settings key each source's switch is stored under. */
 const SOURCE_SETTING_KEYS = {
@@ -157,8 +157,8 @@ const REGION_PORTS = { cn: 41831, global: 41841 };
 const TRAE_REGIONS = ["cn", "ai"];
 const TRAE_PROVIDER_ID_BY_REGION = { cn: "wtqpool-trae-cn", ai: "wtqpool-trae-ai" };
 const TRAE_PROVIDER_NAME_BY_REGION = {
-  cn: "WTQ Pool Trae (CN)",
-  ai: "WTQ Pool Trae (Global)",
+  cn: "Trae CN",
+  ai: "Trae Intl",
 };
 /** Fixed ports, clear of 41811/41812, 41821/41822 and the WorkBuddy pair. */
 const TRAE_PORTS = { cn: 41851, ai: 41861 };
@@ -177,8 +177,8 @@ function activeTraeRegions() {
 const QODER_REGIONS = ["cn", "global"];
 const QODER_PROVIDER_ID_BY_REGION = { cn: "wtqpool-qoder-cn", global: "wtqpool-qoder-global" };
 const QODER_PROVIDER_NAME_BY_REGION = {
-  cn: "WTQ Pool Qoder (CN)",
-  global: "WTQ Pool Qoder (Global)",
+  cn: "Qoder CN",
+  global: "Qoder Intl",
 };
 /** Fixed ports, clear of 41811/41812, 41821/41822 and the two pairs above. */
 const QODER_PORTS = { cn: 41871, global: 41881 };
@@ -2004,21 +2004,24 @@ function syncDeclaration() {
   return result;
 }
 
-/** Rebind a retained roster to the address the current run serves on. */
+/** Keep the saved models, but publish this version's provider name and address. */
 function warmingDescriptor(provider) {
   for (const [region, id] of Object.entries(PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
     const runtime = runtimes.get(region);
     if (runtime?.baseUrl === PLACEHOLDER_BASE_URL) return undefined;
-    return { ...provider, baseUrl: descriptorFor(region).baseUrl };
+    const { name, baseUrl } = descriptorFor(region);
+    return { ...provider, name, baseUrl };
   }
   for (const [region, id] of Object.entries(TRAE_PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
-    return { ...provider, baseUrl: descriptorForTrae(region).baseUrl };
+    const { name, baseUrl } = descriptorForTrae(region);
+    return { ...provider, name, baseUrl };
   }
   for (const [region, id] of Object.entries(QODER_PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
-    return { ...provider, baseUrl: descriptorForQoder(region).baseUrl };
+    const { name, baseUrl } = descriptorForQoder(region);
+    return { ...provider, name, baseUrl };
   }
   return undefined;
 }
@@ -3249,10 +3252,6 @@ function qoderBaseLabel(credential) {
 
 function qoderAccountId(credential, region) {
   return sourceAccountId(region ?? credential.region, credential.userID);
-}
-
-function qoderRowLabel(credential, region) {
-  return qoderLabelOverrides.get(qoderAccountId(credential, region)) ?? qoderBaseLabel(credential);
 }
 
 /**
@@ -4727,7 +4726,7 @@ function parseSelection(body) {
     const map = Object.create(null);
     let stored = 0;
     for (const [id, raw] of Object.entries(overrides)) {
-      if (typeof id !== "string" || id === "") return undefined;
+      if (id === "") return undefined;
       // The same bounds the id list above takes: this map is written to
       // settings.json too, and neither a long key nor a long list of them can
       // match a model the roster carries. Counted as entries are stored rather
@@ -4871,6 +4870,8 @@ async function handlePanelInvoke(channel, payload) {
     case "xd.rescan": {
       // A re-read that outlives this activation must not write its rows back.
       const generation = loadGeneration;
+      const stale = async () => ({ ...await statusDocument({ allowNetwork: false }), refreshing: false, stale: true });
+      if (!stillLoaded(generation)) return stale();
       // One deadline for the whole re-read, because it is the widest pass the
       // panel can ask for: a scan, both strips' sign-ins, every roster and the
       // document. Each part keeps its own bound; this one keeps their sum
@@ -4891,23 +4892,31 @@ async function handlePanelInvoke(channel, payload) {
       // sign-in file is gone, so any held read describes the pool as it was.
       dropGrowthRead();
       if (activeRegions().length > 0) await settleWithin(core.pool.rescan(), left());
+      if (!stillLoaded(generation)) return stale();
       await settleWithin(startRuntimes(), left());
+      if (!stillLoaded(generation)) return stale();
       // Trae/Qoder sign-ins live in their own app files, so a deliberate scan
       // re-reads them to pick up logins made while the panel was open.
       await settleWithin(refreshSourceAccounts(generation), left());
+      if (!stillLoaded(generation)) return stale();
       // A sign-in picked up by the re-read has to reach its gateway and its
       // model row now, not on the next timed refresh: a first login made while
       // the panel was open otherwise left the strip populated while its
       // provider was never started or published.
       await settleWithin(reconcileTraeGateways(), left());
+      if (!stillLoaded(generation)) return stale();
       await settleWithin(reconcileQoderGateways(), left());
+      if (!stillLoaded(generation)) return stale();
       await settleWithin(Promise.all([...Array.from(traeGateways.values()), ...Array.from(qoderGateways.values())]
         .map((entry) => warmSourceDirectory(entry, undefined, true))), left());
+      if (!stillLoaded(generation)) return stale();
       // Concurrent, as in the refresh pass: end to end, two rosters read can
       // spend a whole panel call on their own.
       await settleWithin(Promise.all(Array.from(runtimes.values()).map((runtime) => refreshRuntime(runtime, "rescan", true))), left());
+      if (!stillLoaded(generation)) return stale();
       syncDeclaration();
       const document = await statusDocument({ allowNetwork: true, budgetMs: left() });
+      if (!stillLoaded(generation)) return stale();
       const refreshing = refreshNeeded();
       if (refreshing) scheduleRefresh("panel");
       return { ...document, refreshing };

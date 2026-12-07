@@ -1,3 +1,4 @@
+const functions = require('./functions.cjs')
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const fs = require('node:fs')
@@ -41,18 +42,7 @@ function fakeInput() {
  * still pass.
  */
 function panelFunctions(names, source) {
-  const parts = []
-  for (const name of names) {
-    const from = source.indexOf(`function ${name}(`)
-    assert.notEqual(from, -1, `${name} must exist in the panel`)
-    let depth = 0
-    let index = source.indexOf('{', from)
-    for (; index < source.length; index += 1) {
-      if (source[index] === '{') depth += 1
-      else if (source[index] === '}') { depth -= 1; if (depth === 0) break }
-    }
-    parts.push(source.slice(from, index + 1))
-  }
+  const parts = [functions(source, names)]
   const ceiling = /var MAX_TOKEN_BUDGET = 0x[0-9a-f]+;/.exec(source)
   const context = vm.createContext({
     document: { createElement: () => fakeInput() },
@@ -1823,6 +1813,11 @@ test('a Trae refusal rotates on account-level causes and not on an upstream outa
     { accessToken: 'second', refreshToken: '', expiresAtMs: 0, userId: 'second', edition: 'cn', source: 'desktop' },
   ]
   const cases = [
+    ["a queued request",{"status":200,"body":"event: error\ndata: {\"code\":4001,\"message\":\"{\\\"retryAfterSeconds\\\":45}\"}\n\n","ct":"text/event-stream"},429,true,"45"],
+    ["an invalid function",{"status":200,"body":"event: error\ndata: {\"code\":4001,\"message\":\"bad config\"}\n\n","ct":"text/event-stream"},400,false],
+    ["an unnamed refusal",{"status":200,"body":"event: error\ndata: {\"message\":\"refused\"}\n\n","ct":"text/event-stream"},502,false],
+    ['a bad request', { status: 400, body: 'invalid', ct: 'text/plain' }, 400, false],
+    ['a missing route', { status: 404, body: 'missing', ct: 'text/plain' }, 404, false],
     // [name, upstream answer, expected status, whether the second account must be tried]
     ['a 401', { status: 401, body: 'nope', ct: 'text/plain' }, 401, true],
     ['a 402', { status: 402, body: 'no credits', ct: 'text/plain' }, 402, true],
@@ -1833,7 +1828,7 @@ test('a Trae refusal rotates on account-level causes and not on an upstream outa
     ['a spent balance', { status: 200, body: 'event: error\ndata: {"code":1005,"message":"insufficient credits"}\n\n', ct: 'text/event-stream' }, 402, true],
     ['an upstream 5xxx', { status: 200, body: 'event: error\ndata: {"code":5001,"message":"upstream failed"}\n\n', ct: 'text/event-stream' }, 502, false],
   ]
-  for (const [name, spec, expectedStatus, shouldRotate] of cases) {
+  for (const [name, spec, expectedStatus, shouldRotate, wait] of cases) {
     const tried = []
     const gateway = createTraeGateway({
       port: 0, logger: QUIET,
@@ -1867,6 +1862,7 @@ test('a Trae refusal rotates on account-level causes and not on an upstream outa
         body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }] }),
       })
       await answer.text()
+      if (wait) assert.equal(answer.headers.get('retry-after'), wait)
       assert.equal(answer.status, expectedStatus, `${name}: the client gets the class it can act on`)
       assert.equal(tried.length, shouldRotate ? 2 : 1,
         shouldRotate ? `${name} belongs to the account, so the next sign-in must be tried`
@@ -1885,6 +1881,15 @@ test('a Qoder refusal rotates on account-level causes and not on an upstream out
     { token: 'second', userID: 'second', name: 'second' },
   ]
   const cases = [
+    ["a daily limit",{"status":200,"body":"data: {\"code\":110,\"message\":\"daily quota spent\",\"retryAfterSeconds\":7200}\n\n","ct":"text/event-stream"},429,true,"7200"],
+    ["a queued request",{"status":200,"body":"data: {\"code\":10605,\"message\":\"queued\",\"retryAfterSeconds\":30}\n\n","ct":"text/event-stream"},429,true,"30"],
+    ["a rejected parameter",{"status":200,"body":"data: {\"code\":1210,\"message\":\"reasoning_effort is not supported\"}\n\n","ct":"text/event-stream"},400,false],
+    ["an unknown code",{"status":200,"body":"data: {\"code\":9999,\"message\":\"something went wrong\"}\n\n","ct":"text/event-stream"},502,false],
+    ["a nested sign-in refusal",{"status":200,"body":"data: {\"message\":\"Request failed\",\"details\":{\"message\":\"Login expired\"}}\n\n","ct":"text/event-stream"},401,true],
+    ["queue descriptors",{"status":200,"body":"data: {\"code\":9999,\"message\":\"{\\\"queueType\\\":\\\"q\\\",\\\"isQueued\\\":true}\"}\n\n","ct":"text/event-stream"},429,true],
+    ["a lone descriptor",{"status":200,"body":"data: {\"code\":9999,\"message\":\"{\\\"queueType\\\":\\\"q\\\"}\"}\n\n","ct":"text/event-stream"},502,false],
+    ['a bad request', { status: 400, body: 'invalid', ct: 'text/plain' }, 400, false],
+    ['a missing route', { status: 404, body: 'missing', ct: 'text/plain' }, 404, false],
     ['a 401', { status: 401, body: 'nope', ct: 'text/plain' }, 401, true],
     ['a 402', { status: 402, body: 'no credits', ct: 'text/plain' }, 402, true],
     ['a 429', { status: 429, body: 'slow', ct: 'text/plain', retryAfter: '30' }, 429, true],
@@ -1892,7 +1897,7 @@ test('a Qoder refusal rotates on account-level causes and not on an upstream out
     ['an empty 200', { status: 200, body: '', ct: 'text/event-stream' }, 502, true],
     ['a sign-in refusal', { status: 200, body: 'data: {"code":105,"message":"Login expired"}\n\n', ct: 'text/event-stream' }, 401, true],
   ]
-  for (const [name, spec, expectedStatus, shouldRotate] of cases) {
+  for (const [name, spec, expectedStatus, shouldRotate, wait] of cases) {
     const tried = []
     const gateway = createQoderGateway({
       port: 0, region: 'cn', logger: QUIET,
@@ -1918,6 +1923,7 @@ test('a Qoder refusal rotates on account-level causes and not on an upstream out
         body: JSON.stringify({ model: 'qm', messages: [{ role: 'user', content: 'hi' }] }),
       })
       await answer.text()
+      if (wait) assert.equal(answer.headers.get('retry-after'), wait)
       assert.equal(answer.status, expectedStatus, `${name}: the client gets the class it can act on`)
       assert.equal(tried.length, shouldRotate ? 2 : 1,
         shouldRotate ? `${name} belongs to the account, so the next sign-in must be tried`

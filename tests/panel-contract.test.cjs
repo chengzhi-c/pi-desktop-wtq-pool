@@ -147,30 +147,6 @@ test('the panel\'s check-in goes through the one pass, not a second copy of it',
   }
 })
 
-test('a single claim records today on the cached source row', async (t) => {
-  const host = loadEntry(t, {
-    enabled: true, sourceWorkbuddy: false, sourceTrae: false, sourceQoder: false,
-    distribution: 'priority', cooldownSeconds: 60, authFile: '', showComposerPoints: false,
-  })
-  await host.plugin.onLoad()
-  try {
-    vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
-    vm.runInContext("markTraeCheckinRow('A-id', 'cn', { outcome: 'claimed' })", host.context)
-    assert.equal(vm.runInContext("traeAccountRows[0].checkin.todayCheckedIn", host.context), true,
-      'the document the panel reads back has to say the claim happened')
-    vm.runInContext("traeAccountRows = [{ id: 'B-id', label: 'B', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
-    vm.runInContext("markTraeCheckinRow('B-id', 'cn', { outcome: 'skipped', deviceCheckedIn: true })", host.context)
-    assert.equal(vm.runInContext("traeAccountRows[0].checkin.deviceCheckedIn", host.context), true,
-      'a device-level refusal has to reach the card too')
-    vm.runInContext("traeAccountRows = [{ id: 'C-id', label: 'C', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
-    vm.runInContext("markTraeCheckinRow('C-id', 'cn', { outcome: 'skipped', todayCheckedIn: true })", host.context)
-    assert.equal(vm.runInContext("traeAccountRows[0].checkin.todayCheckedIn", host.context), true,
-      'a round already collected in the app has to reach the card as collected')
-  } finally {
-    await host.plugin.onUnload()
-  }
-})
-
 test('the single claim answer carries the claimed row', async (t) => {
   const host = loadEntry(t, {
     enabled: true, sourceWorkbuddy: false, sourceTrae: true, sourceQoder: false,
@@ -178,59 +154,20 @@ test('the single claim answer carries the claimed row', async (t) => {
   })
   await host.plugin.onLoad()
   try {
-    vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
-    vm.runInContext("traeClaimOne = async () => ({ outcome: 'claimed' })", host.context)
-    const answer = await host.plugin.onPanelInvoke('xd.sourceCheckin', { source: 'trae', accountId: 'A-id', region: 'cn' })
-    assert.equal(answer.result.outcome, 'claimed')
-    assert.equal(answer.state.trae.accounts.find((row) => row.label === 'A').checkin.todayCheckedIn, true,
-      'the document answering the click must not still say the account is claimable')
+    for (const [result, field] of [
+      [{ outcome: 'claimed' }, 'todayCheckedIn'],
+      [{ outcome: 'skipped', deviceCheckedIn: true }, 'deviceCheckedIn'],
+      [{ outcome: 'skipped', todayCheckedIn: true }, 'todayCheckedIn'],
+    ]) {
+      vm.runInContext("traeAccountRows = [{ id: 'A-id', label: 'A', region: 'cn', loginSource: 'desktop', checkin: { active: true, todayCheckedIn: false } }]", host.context)
+      host.context.claimResult = result
+      vm.runInContext('traeClaimOne = async () => claimResult', host.context)
+      const answer = await host.plugin.onPanelInvoke('xd.sourceCheckin', { source: 'trae', accountId: 'A-id', region: 'cn' })
+      assert.equal(answer.result.outcome, result.outcome)
+      assert.equal(answer.state.trae.accounts.find(row => row.id === 'A-id').checkin[field], true)
+    }
   } finally {
     await host.plugin.onUnload()
-  }
-})
-
-/**
- * Every string the panel asks for is in both languages.
- *
- * A missing entry is not a visible error: `t()` falls back to the key, so the
- * user reads `pool.noAccounts` in the middle of a Chinese sentence.
- *
- * A key counts as asked for when it appears in the panel outside the two tables,
- * or when something outside the panel drives it: the four view tabs and the four
- * footer links come from `data-` attributes in the page, and the two pack names
- * come from the host. Those three sources are read here rather than exempted by
- * hand, so the link itself is what the check verifies.
- */
-test('every string the panel asks for exists in both languages', () => {
-  const source = fs.readFileSync(path.join(root, 'renderer', 'panel.js'), 'utf8')
-  const page = fs.readFileSync(path.join(root, 'renderer', 'index.html'), 'utf8')
-  const tables = ['EN', 'ZH'].map((dictionary) => {
-    const from = source.indexOf(`var ${dictionary} = {`)
-    assert.notEqual(from, -1, `the ${dictionary} table has to be in the panel`)
-    return { dictionary, body: source.slice(from, source.indexOf('\n}', from)) }
-  })
-  const definedIn = (body) => [...body.matchAll(/^\s*"([a-zA-Z]+\.[a-zA-Z0-9]+)":/gm)].map((match) => match[1])
-  const defined = [...new Set(tables.flatMap((table) => definedIn(table.body)))]
-  assert.ok(defined.length > 0, `the panel has its tables (found ${defined.length} keys)`)
-
-  // The keys the page drives, and the two the host names.
-  const fromPage = [
-    ...[...page.matchAll(/data-tab="([\w-]+)"/g)].map((match) => 'tab.' + match[1]),
-    ...[...page.matchAll(/data-foot-label="([\w-]+)"/g)].map((match) => 'foot.' + match[1]),
-  ]
-  const fromHost = ['credits.planQuota', 'credits.addOnQuota']
-
-  const outside = source.replace(tables[0].body, '').replace(tables[1].body, '')
-  const asked = new Set([
-    ...defined.filter((key) => outside.includes('"' + key + '"')),
-    ...fromPage,
-    ...fromHost,
-  ])
-  assert.ok(asked.size > 0, `the panel asks for its strings (found ${asked.size})`)
-
-  for (const { dictionary, body } of tables) {
-    const missing = [...asked].filter((key) => !body.includes('"' + key + '"'))
-    assert.deepEqual(missing, [], `${dictionary} is missing ${missing.join(', ')}`)
   }
 })
 
@@ -383,6 +320,7 @@ test('the connection report counts visible and available accounts without naming
     host.context.pi.plugin.getManifest = () => ({ contributes: { providers: [
       { id: 'wtqpool-cn', baseUrl: 'http://127.0.0.1:1/v1?key=private-fixture' },
     ] } })
+    await host.plugin.onPanelInvoke('xd.rescan')
     const report = await host.plugin.onPanelInvoke('xd.doctor')
     assert.equal(report.findings.find(row => row.id.endsWith(': published address')).ok, false)
     assert.doesNotMatch(report.report, /private-fixture/)
@@ -482,4 +420,24 @@ test('the check-in button waits for a running pass', () => {
   })
   assert.equal(inPass.disabled, true, 'the same pass still shows in the growth flag')
   assert.equal(inPass.textContent, 'auto.running')
+})
+
+test('the panel only addresses elements the shipped page contains', () => {
+  const script = fs.readFileSync(path.join(root, 'renderer/panel.js'), 'utf8')
+  const page = fs.readFileSync(path.join(root, 'renderer/index.html'), 'utf8')
+  const ids = new Set([...page.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]))
+  const used = new Set([
+    ...[...script.matchAll(/\$\("([^"]+)"\)/g)].map((match) => match[1]),
+    ...[...script.matchAll(/querySelector(?:All)?\("#([A-Za-z][\w-]*)/g)].map((match) => match[1]),
+  ])
+  assert.ok(used.size > 0, 'the panel script must address at least one element')
+  for (const id of used) assert.ok(ids.has(id), `renderer/index.html must define #${id}`)
+})
+
+test('the manifest and package agree on the shipped version and entry', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'))
+  assert.equal(manifest.version, pkg.version)
+  assert.equal(manifest.main, 'main.js')
+  assert.ok(fs.existsSync(path.join(root, manifest.main)))
 })

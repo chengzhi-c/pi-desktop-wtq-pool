@@ -372,7 +372,7 @@ test('the connection check names a Trae or Qoder start that failed', () => {  co
     qoderGateways: new Map(),
     TRAE_PROVIDER_ID_BY_REGION: {}, TRAE_PROVIDER_NAME_BY_REGION: {},
     QODER_PROVIDER_ID_BY_REGION: { cn: 'wtqpool-qoder-cn' },
-    QODER_PROVIDER_NAME_BY_REGION: { cn: 'WTQ Pool Qoder (CN)' },
+    QODER_PROVIDER_NAME_BY_REGION: { cn: 'Qoder CN' },
     TRAE_PORTS: {}, QODER_PORTS: { cn: 42871 },
     push: (label, ok, detail) => findings.push({ label, ok, detail }),
     declaredSourceBaseUrl: () => undefined,
@@ -380,7 +380,7 @@ test('the connection check names a Trae or Qoder start that failed', () => {  co
   })
   vm.runInContext(block[0], context)
 
-  const endpoint = findings.find((finding) => finding.label === 'WTQ Pool Qoder (CN): endpoint')
+  const endpoint = findings.find((finding) => finding.label === 'Qoder CN: endpoint')
   assert.ok(endpoint !== undefined, 'a gateway that never bound must produce a finding')
   assert.equal(endpoint.ok, false, 'and it must read as a failure, not as health')
   assert.match(endpoint.detail, /EADDRINUSE/, 'carrying the reason the start gave')

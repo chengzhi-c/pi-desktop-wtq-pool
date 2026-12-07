@@ -334,6 +334,12 @@ test('every published model label resolves to one pool, so the readout can answe
       if (label.endsWith('(CN)')) assert.equal(answer.region, 'cn', `${label} names the domestic pool`)
     }
 
+    const bare = labels.find(label => label.endsWith('(CN)')).replace(/ \(CN\)$/, '')
+    const ambiguous = await plugin.onRendererCall('xd.composerPoints', { chip: bare })
+    assert.equal(ambiguous.show, false)
+    assert.equal(ambiguous.ours, true)
+    assert.equal(ambiguous.enabled, true)
+
     const foreign = await plugin.onRendererCall('xd.composerPoints', { chip: 'not-a-model-of-ours' })
     assert.equal(foreign?.show, false, 'a model this pool does not publish shows nothing rather than a made-up figure')
     assert.equal(foreign?.ours, false, 'and says it is not this plugin\'s, so the readout stops asking')
@@ -391,30 +397,6 @@ test('a chip showing the model id still answers, unless two pools share that id'
       'an id two pools publish names neither of them')
     assert.equal(resolver.texts('cn-only-model'), true, 'a unique id keeps the readout polling')
     assert.equal(resolver.texts('both-model'), false, 'a shared id does not')
-  } finally {
-    await plugin.onUnload()
-  }
-})
-
-test('an untagged spelling of a shared name answers nothing', async (t) => {
-  const { plugin, manifestPath } = loadEntry(t, {
-    enabled: true, sourceWorkbuddy: true, sourceTrae: false, sourceQoder: false,
-    distribution: 'priority', cooldownSeconds: 60, authFile: '', showComposerPoints: true,
-  })
-  try {
-    await plugin.onLoad()
-    await plugin.onPanelInvoke('xd.state', {})
-    const labels = publishedLabels(manifestPath)
-    const tagged = labels.find((label) => label.endsWith('(CN)'))
-    assert.equal(typeof tagged, 'string', 'the fixture must publish a tagged label')
-    const bare = tagged.replace(/ \(CN\)$/, '')
-    const answer = await plugin.onRendererCall('xd.composerPoints', { chip: bare })
-    assert.equal(answer?.show, false,
-      `${JSON.stringify(bare)} names both pools, so it must not answer with either balance`)
-    // It is still this plugin's model, so the readout keeps its fast cadence
-    // instead of stopping for good.
-    assert.equal(answer?.ours, true, 'the readout is told the name is ours and still coming')
-    assert.equal(answer?.enabled, true, 'and that the feature itself is on')
   } finally {
     await plugin.onUnload()
   }

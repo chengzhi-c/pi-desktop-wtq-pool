@@ -9,19 +9,6 @@ const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const encoder = new TextEncoder()
 
-/** A readable whose failure is whatever the fixture says it is. */
-function failingSource(failure, opening) {
-  const state = { cancelled: false }
-  const stream = new ReadableStream({
-    start(controller) {
-      if (opening !== undefined) controller.enqueue(encoder.encode(opening))
-      controller.error(failure)
-    },
-    cancel() { state.cancelled = true },
-  })
-  return { stream, state }
-}
-
 test('queue and progress frames keep the downstream stream alive', async () => {
   const { bridgeTraeStream } = require('../lib/trae-shim')
   const { bridgeQoderStream } = require('../lib/qoder-shim')
@@ -184,19 +171,22 @@ test('a peek that fails releases the upstream reader', async () => {
   }
 })
 
-test('a truncated refusal body keeps the status the upstream chose', async () => {
+test('an interrupted refusal preserves its status and any received body', async () => {
   const { openTraeResponse } = require('../lib/trae-shim')
   const { openQoderResponse } = require('../lib/qoder-shim')
-
-  for (const [name, open, message] of [
-    ['trae', openTraeResponse, 'Trae SOLO returned HTTP 429'],
-    ['qoder', openQoderResponse, 'Qoder returned HTTP 429'],
+  for (const [open, fallback] of [
+    [openTraeResponse, 'Trae SOLO returned HTTP 429'],
+    [openQoderResponse, 'Qoder returned HTTP 429'],
   ]) {
-    const { stream } = failingSource(new Error('socket reset'), '{"error":{"message":"rate limited"')
-    const relayed = await open(new Response(stream, { status: 429 }), 'fixture-model')
-    assert.equal(relayed.status, 429, `${name}: the upstream status must survive a truncated body`)
-    const body = await relayed.json()
-    assert.ok(body.error.message.includes(message), `${name}: the status text must survive too`)
+    for (const partial of ['', '{"error":{"message":"rate limited"']) {
+      const source = new ReadableStream({
+        start(controller) { if (partial) controller.enqueue(encoder.encode(partial)) },
+        pull(controller) { controller.error(new Error('socket reset')) },
+      })
+      const relayed = await open(new Response(source, { status: 429 }), 'fixture-model')
+      assert.equal(relayed.status, 429)
+      assert.equal((await relayed.json()).error.message, partial || fallback)
+    }
   }
 })
 
@@ -255,7 +245,7 @@ test('a Qoder retry hint is read from wherever the frame carries it', () => {
 
 test('a Qoder acknowledgement frame with words is not a refusal', () => {
   const { decodeQoderFrame } = require('../lib/qoder-sse')
-  for (const frame of ['{"code":0,"message":"success"}', '{"code":200,"message":"ok"}', '{"code":"0","message":"ok"}']) {
+  for (const frame of ['{"code":0,"message":"success"}', '{"code":200,"message":"ok"}', '{"code":"0","message":"ok"}', '{"choices":[],"code":0}', '{"choices":[],"code":200}']) {
     const decoded = decodeQoderFrame(frame)
     assert.equal(decoded.type, 'unknown', `${frame} must not be a failure`)
   }

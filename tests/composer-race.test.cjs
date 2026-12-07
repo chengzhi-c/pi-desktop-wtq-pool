@@ -49,6 +49,16 @@ function fixture(points) {
     pick: () => picked({ id: 'other-account', label: 'Shared name' }),
     open() { render(); tree.children[0].props.onClick(); render() },
     changeModel(chip) { render(chip); effects[1]() },
+    position(rect, viewport) {
+      context.window = { ...viewport, addEventListener() {}, removeEventListener() {} }
+      context.PANEL_MARGIN = 8
+      context.PANEL_MIN_WIDTH = 280
+      context.PANEL_MAX_WIDTH = 360
+      context.PANEL_MAX_HEIGHT = 320
+      refs[0].current = { getBoundingClientRect: () => rect }
+      effects.at(-1)()
+      return states[3]
+    },
   }
 }
 
@@ -61,6 +71,22 @@ test('PI composer submits the selected account ID', async () => {
   })
   view.resolve({ saved: true, show: true, total: 1000 })
   await new Promise(setImmediate)
+})
+
+test('PI composer keeps its account table readable at either window edge', () => {
+  const view = fixture()
+  const normal = view.position({ top: 600, bottom: 620, right: 900 }, { innerWidth: 1000, innerHeight: 700 })
+  assert.equal(normal.right, 100)
+  assert.equal(normal.minWidth, 280)
+  assert.equal(normal.top, 592)
+  const left = view.position({ top: 600, bottom: 620, right: 136 }, { innerWidth: 1000, innerHeight: 700 })
+  assert.equal(left.minWidth, 280)
+  assert.equal(left.maxWidth, 360)
+  assert.equal(left.right, 632)
+  const narrow = view.position({ top: 150, bottom: 170, right: 136 }, { innerWidth: 240, innerHeight: 700 })
+  assert.equal(narrow.minWidth, 224)
+  assert.equal(narrow.right, 8)
+  assert.equal(narrow.top, 178)
 })
 
 for (const action of ['refresh', 'pick']) {

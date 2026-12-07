@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.chengzhi-c.pi-desktop-wtq-pool",
   "name": "WTQ Pool",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "description": "将本机 WorkBuddy、Trae、Qoder 桌面登录接入 PI-Desktop，并在账号不可用时自动切换。",
   "author": "chengzhi-c (PI-Desktop port of XDTrees/dsh-workbuddy-xdpool)",
   "license": "MIT",
@@ -156,5 +156,5 @@
     ],
     "providers": []
   },
-  "changelog": "修正默认思考等级与 WorkBuddy off 选项显示；修复禁用工具调用、并发冷却、Qoder 登录失效切换和超大流式事件处理；保留结构异常的凭据归档与删除记录；移除 Trae CLI 签到。"
+  "changelog": "六个模型分组使用短名称；修正 WorkBuddy 刷新令牌到期处理、重载期间的账号检测和输入框积分弹窗定位。"
 }

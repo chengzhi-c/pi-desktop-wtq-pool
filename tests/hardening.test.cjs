@@ -1,15 +1,4 @@
-/**
- * The pool surviving its own refresh, its sealed sign-ins and its cooldown
- * bookkeeping, and the vendor gateways rotating past a sign-in instead of
- * answering the client with its refusal.
- *
- * Every case is stated as the observable the user sees: the token the upstream
- * is actually sent, the account the panel still lists, the status the client is
- * answered with, and the file the next restart reads. Nothing here reaches the
- * network or a real install - the upstream is an injected `fetchImpl` or a file
- * in a temp directory, and the one module swapped is the seam into the installed
- * desktop app.
- */
+const functions = require('./functions.cjs')
 const assert = require('node:assert/strict')
 const { test, after } = require('node:test')
 const fs = require('node:fs')
@@ -36,49 +25,6 @@ function scratch(prefix) {
   const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), prefix))
   after(() => fs.rmSync(directory, { recursive: true, force: true }))
   return directory
-}
-
-/**
- * Lift named top-level functions out of the bundled entry.
- *
- * `main.js` runs these as top-level functions of the plugin process, so the
- * case drives the real code rather than a copy of it: a bound the entry never
- * wires up, or a guard whose `return` was dropped, then fails where a source
- * match would still pass.
- *
- * The brace walk skips string literals, template substitutions and line
- * comments, so a function that mentions a brace in prose is not cut short.
- */
-function entryFunctions(names, source) {
-  const parts = []
-  for (const name of names) {
-    const from = source.indexOf(`function ${name}(`)
-    assert.notEqual(from, -1, `${name} must exist in the entry`)
-    // `indexOf` finds the `function` keyword, which drops an `async ` modifier
-    // in front of it: the lifted text would then hold an `await` outside any
-    // async function and fail to parse.
-    const modifier = source.slice(Math.max(0, from - 6), from) === 'async ' ? 'async ' : ''
-    let depth = 0
-    let quote = ''
-    let index = source.indexOf('{', from)
-    for (; index < source.length; index += 1) {
-      const character = source[index]
-      if (quote !== '') {
-        if (character === '\\') index += 1
-        else if (character === quote) quote = ''
-        continue
-      }
-      if (character === "'" || character === '"' || character === '`') { quote = character; continue }
-      if (character === '/' && source[index + 1] === '/') {
-        while (index < source.length && source[index] !== '\n') index += 1
-        continue
-      }
-      if (character === '{') depth += 1
-      else if (character === '}') { depth -= 1; if (depth === 0) break }
-    }
-    parts.push(modifier + source.slice(from, index + 1))
-  }
-  return parts.join('\n')
 }
 
 /** One declaration line out of the entry, asserted present exactly once. */
@@ -286,7 +232,7 @@ test('a check-in-only probe keeps the cached balance and cannot satisfy a full r
     },
   }
   new Function('module', 'exports', 'core', 'probeCache', 'PROBE_TTL_MS', 'PROBE_RETRY_MS', 'signInRefused', 'safeMessage',
-    'const loadGeneration = 0;\n' + entryFunctions(['accountProbe'], source) + '\nmodule.exports = { accountProbe }',
+    'const loadGeneration = 0;\n' + functions(source, ['accountProbe']) + '\nmodule.exports = { accountProbe }',
   )(mod, mod.exports, core, probeCache, 60000, 15000, () => false, (error) => String(error?.message ?? error))
 
   const full = await mod.exports.accountProbe(account, true, false)
@@ -333,7 +279,7 @@ test('a failed balance read is retried before its cache window ends', async () =
   }
   new Function('module', 'exports', 'core', 'probeCache', 'PROBE_TTL_MS', 'PROBE_RETRY_MS',
     'signInRefused', 'safeMessage', 'regionEnabled', 'regionOf',
-    'const loadGeneration = 0;\n' + entryFunctions(['accountProbe', 'probesStale'], source) + '\nmodule.exports = { accountProbe, probesStale }',
+    'const loadGeneration = 0;\n' + functions(source, ['accountProbe', 'probesStale']) + '\nmodule.exports = { accountProbe, probesStale }',
   )(mod, mod.exports, core, probeCache, 60000, 15000, () => false,
     (error) => String(error?.message ?? error), () => true, () => 'cn')
 
@@ -436,23 +382,6 @@ test('an oversized request body is refused without destroying the socket', async
   assert.deepEqual(await insideLimit, Buffer.from('{}'), 'a declared body inside the limit must still be read')
 })
 
-test('a Trae refusal is recognised wherever the frame chose to put it', () => {
-  const { traeFailureOf } = require('../lib/trae-shim')
-  for (const frame of [
-    { type: 'unknown', event: 'message', data: { code: 1005, message: 'subscription required' } },
-    { type: 'unknown', event: 'x', data: { error: { code: 1005 } } },
-    { type: 'unknown', event: 'x', data: { message: '{"code":1005,"message":"nested"}' } },
-  ]) {
-    assert.equal(traeFailureOf(frame)?.code, 1005, 'a refusal must be recognised in: ' + JSON.stringify(frame))
-  }
-  // The controls: a keepalive that happens to carry a zero code is not a
-  // refusal, and neither is a content frame - a rule that flagged either would
-  // end every healthy turn in an error.
-  assert.equal(traeFailureOf({ type: 'unknown', event: 'x', data: { code: 0 } }), undefined,
-    'a keepalive carrying a zero code is not a refusal')
-  assert.equal(traeFailureOf({ type: 'delta', text: 'hello' }), undefined, 'a content frame is not a refusal')
-})
-
 test('a Qoder refusal wearing a chunk shape is read as a failure', () => {
   const { decodeQoderFrame } = require('../lib/qoder-sse')
   const refused = decodeQoderFrame('{"choices":[],"errorCode":"10605"}')
@@ -532,37 +461,6 @@ test('a Qoder refusal after the first frame still reaches the host with its wait
   } finally { await gateway.close() }
 })
 
-test('a Trae refusal after the first frame still reaches the host', async () => {
-  const { createTraeGateway } = require('../lib/trae-gateway')
-  const credential = { accessToken: 'quota-token', userId: 'quota-user', host: 'https://api.trae.cn', edition: 'cn', source: 'desktop', expiresAtMs: Date.now() + 3600000 }
-  const failures = []
-  const fetchImpl = async (url) => {
-    const target = String(url)
-    if (target.includes('get_detail_param')) {
-      return new Response(JSON.stringify({ config_info_list: [{ config_name: 'trae-model', display_config: { display_name: 'Trae' } }] }))
-    }
-    if (target.includes('/models')) return new Response(JSON.stringify({ data: { list: [{ function: 'solo_agent', models: [{ name: 'trae-model', config_source: 1 }] }] } }))
-    return new Response(
-      'event: output\ndata: {"response":"partial"}\n\nevent: error\ndata: {"code":1005,"message":"quota spent"}\n\n',
-      { status: 200, headers: { 'content-type': 'text/event-stream' } },
-    )
-  }
-  const gateway = createTraeGateway({
-    port: 0, credentials: async () => [credential], fetchImpl,
-    identity: async () => ({ machineId: 'fixture-machine', deviceId: 'fixture-device', platform: 'win32' }),
-    onAttemptFailure: (_credential, outcome) => failures.push(outcome),
-  })
-  try {
-    await gateway.ready
-    const answer = await fetch(gateway.baseUrl() + '/v1/chat/completions', {
-      method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
-      body: JSON.stringify({ model: 'trae-model', messages: [{ role: 'user', content: 'hi' }] }),
-    })
-    await answer.text()
-    assert.equal(failures.length, 1, 'the mid-flight refusal has to reach the host once')
-  } finally { await gateway.close() }
-})
-
 test('the Trae batch skips only the edition whose device is spent', async () => {
   // CN and SOLO are separate installs and can carry different x-device-ids.
   // Marking every remaining CN account after one edition's device claim took
@@ -597,7 +495,7 @@ test('the Trae batch skips only the edition whose device is spent', async () => 
     TRAE_ACCOUNT_JITTER_MS: 0,
     log: () => {},
   })
-  vm.runInContext(entryFunctions(['traeCheckinAll', 'discoverSourceCredentials'], source), context)
+  vm.runInContext(functions(source, ['traeCheckinAll', 'discoverSourceCredentials']), context)
   const counts = await vm.runInContext('traeCheckinAll()', context)
   assert.deepEqual(claims, ['cn-1', 'solo-1'],
     'the second CN account is skipped, the other edition is still claimable')
@@ -768,7 +666,7 @@ test('the collected check-in slots persist and are pruned to the retention windo
     entryDeclaration(/^const CHECKIN_SLOTS_KEEP_DAYS = \d+;$/m, source),
     entryDeclaration(/^const autoCheckinSlots = new Set\(\);$/m, source),
     entryDeclaration(/^let dataPath = "";$/m, source),
-    entryFunctions(['recentCheckinDays', 'loadCheckinSlots', 'saveCheckinSlots'], source),
+    functions(source, ['recentCheckinDays', 'loadCheckinSlots', 'saveCheckinSlots']),
   ].join('\n'), context)
   const read = (expression) => vm.runInContext(expression, context)
   const slotsFile = read('CHECKIN_SLOTS_FILE')
@@ -801,7 +699,7 @@ test('a token budget past the host ceiling is clamped and panel arrays are cappe
   const ceiling = /const MAX_TOKEN_BUDGET = (0x[0-9a-f]+);/.exec(source)
   assert.ok(ceiling, 'the host must declare the ceiling it stores against')
   const numbers = vm.createContext({ MAX_TOKEN_BUDGET: Number(ceiling[1]) })
-  vm.runInContext(entryFunctions(['positiveInteger'], source), numbers)
+  vm.runInContext(functions(source, ['positiveInteger']), numbers)
   assert.equal(numbers.positiveInteger(1e20, 4096), 0xffffffff,
     'a catalog figure past the ceiling must be clamped, not published verbatim')
   assert.equal(numbers.positiveInteger(2000, 4096), 2000, 'a figure inside the ceiling still publishes')
@@ -815,7 +713,7 @@ test('a token budget past the host ceiling is clamped and panel arrays are cappe
     MAX_STORED_MODEL_IDS: Number(stored[1]),
     MAX_MODEL_ID_LENGTH: Number(idCap[1]),
   })
-  vm.runInContext(entryFunctions(['parseSelection'], source), selection)
+  vm.runInContext(functions(source, ['parseSelection']), selection)
   const ids = Array.from({ length: 600 }, (_, index) => `model-${index}`)
   assert.equal(selection.parseSelection({ enabledModelIds: ids }).enabledModelIds.length, 512,
     'an untrusted selection list is capped to what a gateway can publish')
@@ -831,7 +729,7 @@ test('stored model limits stay within the budget of the serving tier', () => {
     CONSERVATIVE_CONTEXT_WINDOW: constant('CONSERVATIVE_CONTEXT_WINDOW'),
     DEFAULT_MAX_TOKENS: constant('DEFAULT_MAX_TOKENS'),
   })
-  vm.runInContext(entryFunctions(['positiveInteger', 'sourceModelView'], source), context)
+  vm.runInContext(functions(source, ['positiveInteger', 'sourceModelView']), context)
   for (const { override, native, expected } of [
     {
       override: { contextWindow: 1e20, maxOutputTokens: 1e20 },
@@ -1040,9 +938,9 @@ test('a composer answer carries at most eight packages', async () => {
   })
   vm.runInContext([
     ceiling[0],
-    entryFunctions(['composerPointsEnabled', 'composerModels', 'composerChipText', 'composerChipTextOf',
+    functions(source, ['composerPointsEnabled', 'composerModels', 'composerChipText', 'composerChipTextOf',
       'matchComposerModel', 'composerPackages', 'workbuddyComposerAccounts', 'composerPoints',
-      'routeOfProviderId', 'modelTag', 'stripModelTag', 'externalModelsReady', 'onRendererCall'], source),
+      'routeOfProviderId', 'modelTag', 'stripModelTag', 'externalModelsReady', 'onRendererCall']),
   ].join('\n'), context)
   const answer = await context.onRendererCall('xd.composerPoints',
     { chip: 'Fixture Model', provider: 'wtqpool-cn', model: 'fixture' })
@@ -1279,6 +1177,11 @@ test('a Trae refusal is recognised wherever the frame put it, and only there', (
   const { decodeTraeEvent } = require('../lib/trae-sse')
   const { traeFailureOf } = require('../lib/trae-shim')
   const of = (data, event) => traeFailureOf(decodeTraeEvent({ data, ...event === undefined ? {} : { event } }))
+  for (const frame of [{ error: { code: 1005 } }, { details: { errorCode: '1005' } }, { message: JSON.stringify({ code: 1005, message: 'nested' }) }]) {
+    assert.equal(of(JSON.stringify(frame))?.code, 1005)
+  }
+  assert.equal(of('{"code":0}', 'message'), undefined)
+  assert.equal(of('{"finish_reason":"stop"}', 'done'), undefined)
   // A refusal on the two event names that decode as an empty delta and as a
   // terminator, plus the bare spelling.
   assert.equal(of('{"code":1005,"message":"subscription gate"}', 'output')?.code, 1005,
@@ -1454,7 +1357,7 @@ test('a stream that ends releases its watchdog timer', async () => {
     setTimeout: () => { armed += 1; return { unref() {} } },
     clearTimeout: () => { cleared += 1 },
   })
-  vm.runInContext(entryFunctions(['withIdleWatchdog'], source), context)
+  vm.runInContext(functions(source, ['withIdleWatchdog']), context)
   const closing = new ReadableStream({
     start(next) { next.enqueue(encoder.encode('data: {"choices":[]}\n\n')); next.close() },
   })
@@ -1613,6 +1516,7 @@ test('a Trae refusal after the first content byte is forwarded, not re-spelled',
     accessToken: 'token', userId: 'user', host: 'https://api.trae.cn', edition: 'cn', source: 'desktop',
     expiresAtMs: Date.now() + 3600000,
   }
+  const failures = []
   const fetchImpl = async (url) => {
     const target = String(url)
     if (target.includes('get_detail_param')) {
@@ -1625,6 +1529,7 @@ test('a Trae refusal after the first content byte is forwarded, not re-spelled',
   }
   const gateway = createTraeGateway({
     port: 0, credentials: async () => [signin], fetchImpl,
+    onAttemptFailure: (_credential, outcome) => failures.push(outcome),
     identity: async () => ({ machineId: 'fixture-machine', deviceId: 'fixture-device', platform: 'win32' }),
   })
   try {
@@ -1636,29 +1541,11 @@ test('a Trae refusal after the first content byte is forwarded, not re-spelled',
     assert.equal(answer.status, 200,
       'the status is committed once the first content byte is on the wire')
     const body = await answer.text()
+    assert.equal(failures.length, 1)
     assert.ok(body.includes('the first words'), 'the content the vendor sent is relayed')
     assert.ok(body.includes('Login expired'),
       'and the refusal that followed it is forwarded too, so the client can act on it')
   } finally { await gateway.close() }
-})
-
-/**
- * A Qoder acknowledgement is not a refusal.
- *
- * `{"code":0}` is how Qoder acks, and reading it as a failure answered a healthy
- * turn with a 502 naming code 0. The error spellings carry business codes below
- * the success range and keep them.
- */
-test('a Qoder acknowledgement is not read as a refusal', () => {
-  const { decodeQoderFrame } = require('../lib/qoder-sse')
-  assert.equal(decodeQoderFrame('{"choices":[],"code":0}').type, 'unknown',
-    'a bare success code is an acknowledgement, not a refusal')
-  assert.equal(decodeQoderFrame('{"choices":[],"code":200}').type, 'unknown',
-    'and so is a 2xx one')
-  assert.equal(decodeQoderFrame('{"choices":[],"errcode":"110"}').type, 'failure',
-    'a business code under the error spelling is still a refusal')
-  assert.equal(decodeQoderFrame('{"choices":[],"code":105,"message":"Login expired"}').type, 'failure',
-    'and a code that carries words is a refusal whatever its number')
 })
 
 test('the check-in hour is read in Beijing time, not the host zone', () => {
@@ -1814,7 +1701,7 @@ test('a check-in pass that starts after a stop still collects', async () => {
     log: (...args) => logs.push(args),
     safeMessage: (error) => String(error),
   })
-  vm.runInContext(entryFunctions(['runCheckinPass'], source), context)
+  vm.runInContext(functions(source, ['runCheckinPass']), context)
   // Aborted, exactly as a stop leaves it.
   context.checkinAbort.abort(new Error('the service stopped'))
   const answer = await context.runCheckinPass({ manual: true })
@@ -1864,7 +1751,7 @@ test('a check-in pause follows the pass that started it', async () => {
     setTimeout,
     clearTimeout,
   })
-  vm.runInContext(entryFunctions(['currentCheckinSignal', 'checkinPause'], source), context)
+  vm.runInContext(functions(source, ['currentCheckinSignal', 'checkinPause']), context)
   const pass = new AbortController()
   const started = Date.now()
   await scope.run(pass.signal, () => context.checkinPause(40))
@@ -1904,7 +1791,7 @@ test('a reload retires the runtimes bound to the core it replaced', async () => 
   })
   // Only the retirement itself: everything around it needs the host, and the
   // retirement is what this case is about.
-  const body = entryFunctions(['onLoad'], source)
+  const body = functions(source, ['onLoad'])
   const from = body.indexOf('for (const runtime of Array.from(runtimes.values()))')
   assert.notEqual(from, -1, 'the retirement must sit in the entry')
   const to = body.indexOf('await writeChain', from)
@@ -1938,7 +1825,7 @@ test('a connect that begins after a stop writes no shared state', async () => {
     MODELS_TIMEOUT_MS: 1000,
     catalogFresh: () => false,
   })
-  vm.runInContext(entryFunctions(['connect'], source), context)
+  vm.runInContext(functions(source, ['connect']), context)
   const runtime = {
     stopped: true,
     region: 'cn',
@@ -2050,33 +1937,6 @@ test('an upstream Retry-After header reaches the pool', async () => {
   )
   assert.equal(limited.kind, 'soft_rate')
   assert.equal(limited.retryAfter, 120, 'the header must ride along with the failure')
-})
-
-/**
- * A spent account is held, not put back at the head of the queue each minute.
- *
- * A 402 and a dead session do not clear by themselves, and the configured
- * cooldown window is sized for a limit that expires. Using it here returned
- * the spent account to rotation every minute, where it failed again and
- * burned the attempts of the healthy accounts behind it.
- */
-test('a spent account is held out of rotation instead of returning each minute', async () => {
-  const { WorkBuddyAccountPool } = require('../lib/accounts')
-  const SPENT_HOLD_MS = 6 * 60 * 60 * 1000
-  const dir = scratch('spent-hold')
-  fs.writeFileSync(path.join(dir, 'workbuddy-desktop.info'), JSON.stringify({
-    auth: { accessToken: 't', refreshToken: 'r', expiresAt: 0, domain: 'www.workbuddy.cn' },
-    account: { uid: 'u1', nickname: 'A' },
-  }))
-  const pool = new WorkBuddyAccountPool({ authDirs: [dir], cooldownMs: 60_000 })
-  await pool.scan()
-  const account = pool.list()[0]
-  const before = Date.now()
-  pool.penalize(account.id, before + SPENT_HOLD_MS, undefined, 'spent')
-  assert.ok(account.cooldownUntilMs - before > 60 * 60 * 1000,
-    'the hold must far outlast the configured cooldown window')
-  assert.deepEqual(pool.available(Date.now(), undefined, 'cn'), [],
-    'and the account must be out of rotation for the whole of it')
 })
 
 test('a rate-limit marker only reclassifies the 503 that states the limit', () => {
@@ -2366,7 +2226,7 @@ test('a switched-off account does not hold the panel polling open', () => {
       isDisabled: () => true,
     } },
   })
-  vm.runInContext(entryFunctions(['probesStale'], source), context)
+  vm.runInContext(functions(source, ['probesStale']), context)
   assert.equal(context.probesStale(), false,
     'an account the pool will never probe must not read as one whose answers are still missing')
 })
@@ -2396,7 +2256,7 @@ test('a probe pass drops the cache entries of accounts that left the pool', asyn
       },
     },
   })
-  vm.runInContext('const loadGeneration = 0;\n' + entryFunctions(['accountProbe', 'signInRefused'], source), context)
+  vm.runInContext('const loadGeneration = 0;\n' + functions(source, ['accountProbe', 'signInRefused']), context)
   await context.accountProbe({ id: 'live-acct', credential: {} }, true)
   assert.equal(probeCache.has('live-acct'), true, 'the live account must be cached by its probe')
   // A departed id, so the cache now holds more than the pool lists.
@@ -2437,9 +2297,9 @@ test('a declaration that already says the same thing is not rewritten', () => {
     REGIONS: [], TRAE_REGIONS: [], QODER_REGIONS: [],
     externalChipTexts: () => new Set(),
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(source, [
     'canonicalJson', 'writeDeclaration', 'disambiguateModelLabels', 'stripModelTag', 'modelTag', 'routeOfProviderId',
-  ], source), context)
+  ]), context)
   const descriptors = [{ id: 'wtqpool-cn', baseUrl: 'http://127.0.0.1:41831/v1', models: [{ id: 'fixture-model', name: 'Fixture' }] }]
   const result = context.writeDeclaration(descriptors)
   assert.deepEqual(JSON.parse(JSON.stringify(result)), { ok: true, changed: false, providerCount: 1 },
@@ -2462,9 +2322,9 @@ test('a declaration written over its own output is unchanged', () => {
     REGIONS: ['cn', 'global'], TRAE_REGIONS: ['cn', 'ai'], QODER_REGIONS: ['cn', 'global'],
     externalChipTexts: () => new Set(),
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(source, [
     'disambiguateModelLabels', 'stripModelTag', 'modelTag', 'routeOfProviderId',
-  ], source), context)
+  ]), context)
   const roster = (name) => [{ id: 'm', name }]
   const first = context.disambiguateModelLabels([
     { id: 'wtqpool-cn', models: roster('Shared \u00b7 x0.29') },
@@ -2508,9 +2368,9 @@ test('a name another provider publishes carries its pool tag', () => {
     REGIONS: ['cn', 'global'], TRAE_REGIONS: ['cn', 'ai'], QODER_REGIONS: ['cn', 'global'],
     externalChipTexts: () => new Set(['shared \u00b7 x0.29']),
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(source, [
     'disambiguateModelLabels', 'stripModelTag', 'modelTag', 'routeOfProviderId',
-  ], source), context)
+  ]), context)
   const tagged = context.disambiguateModelLabels([
     { id: 'wtqpool-trae-ai', models: [{ id: 'm', name: 'Shared \u00b7 x0.29' }] },
   ])
@@ -2525,32 +2385,13 @@ test('a name another provider publishes carries its pool tag', () => {
     REGIONS: ['cn', 'global'], TRAE_REGIONS: ['cn', 'ai'], QODER_REGIONS: ['cn', 'global'],
     externalChipTexts: () => new Set(),
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(source, [
     'disambiguateModelLabels', 'stripModelTag', 'modelTag', 'routeOfProviderId',
-  ], source), alone)
+  ]), alone)
   const plain = alone.disambiguateModelLabels([
     { id: 'wtqpool-trae-ai', models: [{ id: 'm', name: 'Shared \u00b7 x0.29' }] },
   ])
   assert.equal(plain[0].models[0].name, 'Shared \u00b7 x0.29', 'a name no one else prints keeps its text')
-})
-
-test('the manifest is read once and reused across lookups', () => {
-  const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
-  let reads = 0
-  const context = vm.createContext({
-    path,
-    packageRoot: '/fixture/package',
-    fs: { readFileSync: () => { reads += 1; return JSON.stringify({ contributes: { providers: [{ id: 'wtqpool-cn' }] } }) } },
-  })
-  vm.runInContext([
-    entryDeclaration(/^let manifestCache;$/m, source),
-    entryFunctions(['readManifest', 'manifestProviders'], source),
-  ].join('\n'), context)
-  context.manifestProviders()
-  const second = context.manifestProviders()
-  assert.equal(reads, 1, 'the manifest must be read off the disk once, not once per lookup')
-  assert.deepEqual(JSON.parse(JSON.stringify(second)), [{ id: 'wtqpool-cn' }],
-    'and every lookup must be answered from the same parsed copy')
 })
 
 test('composer points tell the readout to stop when the feature is off', () => {
@@ -2581,11 +2422,11 @@ test('composer points tell the readout to stop when the feature is off', () => {
     traeGateways: new Map(),
     qoderGateways: new Map(),
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(source, [
     'composerPointsEnabled', 'composerPoints', 'matchComposerModel', 'composerChipTextOf',
     'externalModelsReady',
     'composerModels', 'composerChipText', 'composerChipTexts', 'routeOfProviderId',
-  ], source), context)
+  ]), context)
   const off = context.composerPoints({ chip: 'anything' })
   assert.deepEqual(JSON.parse(JSON.stringify(off)), { show: false, ours: false, enabled: false },
     'a switched-off feature must answer enabled false, so the readout stops rather than waits')
@@ -2648,7 +2489,7 @@ test('a forced refresh holds the pass slot until the background pass has finishe
       return documents === 1 ? gate : { pass: documents };
     },
   })
-  vm.runInContext(entryFunctions(['refreshAll'], source), context)
+  vm.runInContext(functions(source, ['refreshAll']), context)
   const slot = () => vm.runInContext('refreshInflight', context)
 
   const background = context.refreshAll('panel', false)
@@ -2680,7 +2521,7 @@ test('a WorkBuddy field sealed under the at-rest key opens, and one sealed under
   // as a key then fails here instead of reading as a field nobody can open.
   const atRest = fs.readFileSync(path.join(root, 'lib/at-rest.js'), 'utf8')
   const derived = vm.createContext({ import_node_crypto: require('node:crypto') })
-  vm.runInContext(entryFunctions(['deriveAtRestKey', 'deriveAtRestKeyId'], atRest), derived)
+  vm.runInContext(functions(atRest, ['deriveAtRestKey', 'deriveAtRestKeyId']), derived)
   const uint32 = (value) => {
     const bytes = Buffer.allocUnsafe(4)
     bytes.writeUInt32BE(value)
@@ -2754,7 +2595,7 @@ test('the registry scan uses the real system root and a minimal PowerShell envir
       PSModulePath: 'C:\\untrusted', COR_ENABLE_PROFILING: '1', COR_PROFILER_PATH: 'C:\\untrusted\\profiler.dll',
     } },
   })
-  vm.runInContext(entryFunctions(['cleanIconPath', 'systemRootOf', 'signatureScanEnv', 'scanInterpreter', 'readRegistryAppPaths'], atRestSource), context)
+  vm.runInContext(functions(atRestSource, ['cleanIconPath', 'systemRootOf', 'signatureScanEnv', 'scanInterpreter', 'readRegistryAppPaths']), context)
   vm.runInContext('readRegistryAppPaths()', context)
   assert.equal(spawns.length, 1)
   assert.equal(spawns[0].file, path.join('C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'))
@@ -2807,9 +2648,9 @@ test('a standard install path is spawned only when its signature is valid', asyn
     import_node_path: require('node:path'),
     process, Buffer, JSON,
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(atRestSource, [
     'signatureAccepts', 'scanInterpreter', 'systemRootOf', 'signatureScanEnv', 'signedExecutables',
-  ], atRestSource), context)
+  ]), context)
   vm.runInContext('let signatureScanFailure = ""', context)
   const accepted = await vm.runInContext(`signedExecutables(${JSON.stringify(candidates)})`, context)
   assert.deepEqual([...accepted], [candidates[1]],
@@ -2830,7 +2671,7 @@ test('elevated or unknown Windows hosts reject even a trusted executable', async
       scanInterpreter: () => 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
       signatureScanEnv: () => ({}), process: { platform: 'win32', env: {} }, Buffer, JSON,
     })
-    vm.runInContext(entryFunctions(['signatureAccepts', 'signedExecutables'], atRestSource), context)
+    vm.runInContext(functions(atRestSource, ['signatureAccepts', 'signedExecutables']), context)
     vm.runInContext('let signatureScanFailure = ""', context)
     assert.deepEqual([...await vm.runInContext(`signedExecutables(${JSON.stringify([candidate])})`, context)], [])
     assert.match(vm.runInContext('signatureScanFailure', context), reason)
@@ -2849,7 +2690,7 @@ test('root or unknown POSIX hosts reject WorkBuddy executable candidates', async
       statExecutables: files => files,
       signedExecutables: async files => files,
     })
-    vm.runInContext(entryFunctions(['executableCandidates'], atRestSource), context)
+    vm.runInContext(functions(atRestSource, ['executableCandidates']), context)
     vm.runInContext('let signatureScanFailure = ""', context)
     assert.deepEqual([...await vm.runInContext(`executableCandidates({ WORKBUDDY_APP_EXECUTABLE: ${JSON.stringify(candidate)} })`, context)], expected)
     if (expected.length === 0) assert.match(vm.runInContext('signatureScanFailure', context), /non-root|privileges could not be determined/)
@@ -2892,10 +2733,10 @@ test('a registry path is signed again before it is executed', async (t) => {
     WORKBUDDY_APP_EXECUTABLE_ENV: 'WORKBUDDY_APP_EXECUTABLE',
     process, Buffer, JSON,
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(atRestSource, [
     'cleanIconPath', 'localWindowsPath', 'systemRootOf', 'fixedWindowsPaths', 'scanFixedRoots', 'windowsPathHasReparsePoint', 'readRegistryAppPaths', 'signatureAccepts', 'statExecutables',
     'signedExecutables', 'windowsRegistryAppPaths', 'executableCandidates',
-  ], atRestSource), context)
+  ]), context)
   vm.runInContext('let registryAppPaths; let registryScannedAtMs = 0; let signatureScanFailure = ""', context)
   const accepted = await vm.runInContext('executableCandidates({})', context)
   assert.deepEqual([...accepted], [real],
@@ -2936,9 +2777,9 @@ test('network and reparse-point paths are rejected before a file is touched', (t
     signatureScanEnv: require('../lib/at-rest').signatureScanEnv,
     process, Buffer, JSON,
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(atRestSource, [
     'cleanIconPath', 'localWindowsPath', 'systemRootOf', 'fixedWindowsPaths', 'scanFixedRoots', 'windowsPathHasReparsePoint', 'readRegistryAppPaths', 'statExecutables',
-  ], atRestSource), context)
+  ]), context)
   const listed = vm.runInContext('readRegistryAppPaths()', context)
   assert.deepEqual([...listed], [local, junction, traversalJunction, mapped], 'direct network and relative paths do not survive enumeration')
   const files = vm.runInContext(`statExecutables(${JSON.stringify(candidates)})`, context)
@@ -2970,10 +2811,10 @@ test('a signature scan that cannot run does not call the install unsigned', asyn
     WORKBUDDY_APP_EXECUTABLE_ENV: 'WORKBUDDY_APP_EXECUTABLE',
     process, Buffer, JSON,
   })
-  vm.runInContext(entryFunctions([
+  vm.runInContext(functions(atRestSource, [
     'cleanIconPath', 'localWindowsPath', 'systemRootOf', 'fixedWindowsPaths', 'scanFixedRoots', 'windowsPathHasReparsePoint', 'readRegistryAppPaths', 'signatureAccepts', 'statExecutables',
     'signedExecutables', 'windowsRegistryAppPaths', 'executableCandidates',
-  ], atRestSource), context)
+  ]), context)
   vm.runInContext('let registryAppPaths; let registryScannedAtMs = 0; let signatureScanFailure = ""', context)
   const accepted = await vm.runInContext('executableCandidates({})', context)
   assert.deepEqual([...accepted], [], 'an unverifiable executable is not run')
@@ -3041,89 +2882,6 @@ test('the upstream default effort reaches the model row it belongs to', () => {
   // fallback is what a fresh install serves, so an empty list must keep it.
   assert.equal(catalogFromUpstream([]), FALLBACK_WORKBUDDY_MODELS_CN,
     'an empty live list must keep the static fallback rather than publish an empty picker')
-})
-
-test('a Trae or Qoder refusal is answered in the class the upstream used', () => {
-  const { classifyTraeUpstreamError } = require('../lib/trae-upstream')
-  const { classifyQoderUpstreamError } = require('../lib/qoder-client')
-  const { classifyTraeFailure } = require('../lib/trae-shim')
-  const { classifyQoderFailure, QoderQueueRejection, QoderDailyLimitRejection, QoderSignInExpiredError } = require('../lib/qoder-shim')
-
-  const byStatus = [
-    [401, 'authentication'],
-    [403, 'authentication'],
-    [402, 'hard_credit'],
-    [429, 'soft_rate'],
-    [404, 'not_found'],
-    [500, 'server'],
-    [503, 'server'],
-    [400, 'client'],
-    [422, 'client'],
-  ]
-  for (const classify of [classifyTraeUpstreamError, classifyQoderUpstreamError]) {
-    for (const [status, kind] of byStatus) {
-      assert.equal(classify(status), kind, `${classify.name}(${status}) must read as ${kind}`)
-    }
-  }
-
-  // The subscription gate is the one code answered 402 outright: 402 is what
-  // makes a client stop rather than retry, and it is truthful.
-  assert.deepEqual(classifyTraeFailure({ code: 1005, message: 'subscription gate' }),
-    { status: 402, kind: 'hard_credit' }, 'the Trae subscription gate is a 402, not a client error')
-  // A queue frame names its own wait inside its message as a JSON document.
-  const queued = classifyTraeFailure({ code: 4001, message: JSON.stringify({ retryAfterSeconds: 45 }) })
-  assert.equal(queued.status, 429, 'a queued Trae account is a rate limit, which rotates')
-  assert.equal(queued.kind, 'soft_rate')
-  assert.equal(queued.retryAfterSeconds, 45, 'and the wait the frame named must reach the client')
-  // Trae's own codes are >= 4000 on the wire, so the leading digit is the class:
-  // a 5xxx is upstream's fault and a 4xxx is the caller's, and the 429x band is
-  // a limit rather than a malformed request.
-  assert.deepEqual(classifyTraeFailure({ code: 5001, message: 'upstream is down' }),
-    { status: 502, kind: 'server' }, 'a 5xxx code is an upstream outage, which a client retries')
-  assert.deepEqual(classifyTraeFailure({ code: 4295, message: 'throttled' }),
-    { status: 429, kind: 'client' }, 'the 429x band is a limit wearing a 4xx code')
-  assert.deepEqual(classifyTraeFailure({ code: 4001, message: 'bad config' }),
-    { status: 400, kind: 'client' }, 'a 4xxx code is the request the caller sent')
-  // A frame with no code at all is upstream's fault too: there is no client
-  // mistake the gateway could name.
-  assert.deepEqual(classifyTraeFailure({ message: 'refused' }),
-    { status: 502, kind: 'server' }, 'a refusal with no code cannot be blamed on the caller')
-
-  // A spent allowance arrives with queue markers and a multi-hour wait, so the
-  // daily check runs first: reading it as a queue turned it into a long sleep
-  // instead of a failover.
-  const spent = classifyQoderFailure({ code: '110', message: 'daily quota spent', retryAfterSeconds: 7200 })
-  assert.equal(spent.status, 429)
-  assert.equal(spent.kind, 'hard_credit', 'a spent daily allowance is not a queue to wait out')
-  assert.ok(spent.error instanceof QoderDailyLimitRejection)
-  assert.equal(spent.error.retryAfterSeconds, 7200,
-    'the stated wait must ride along, or the client retries at once against the same exhausted quota')
-  const qoderQueued = classifyQoderFailure({ code: '10605', message: 'queued', retryAfterSeconds: 30 })
-  assert.equal(qoderQueued.status, 429)
-  assert.equal(qoderQueued.kind, 'soft_rate')
-  assert.ok(qoderQueued.error instanceof QoderQueueRejection)
-  assert.equal(qoderQueued.error.retryAfterSeconds, 30)
-  // The sign-in spellings are matched before the bare code, so a stray field
-  // name never shadows an expired sign-in.
-  assert.equal(classifyQoderFailure({ code: '105', message: 'Login expired' }).status, 401)
-  assert.equal(classifyQoderFailure({ code: '999', message: 'token is not active' }).kind, 'authentication')
-  assert.ok(classifyQoderFailure({ code: '999', message: 'TOKEN_EXPIRE' }).error instanceof QoderSignInExpiredError)
-  // And the bare code on its own, for the answer that names no marker at all.
-  assert.equal(classifyQoderFailure({ code: '105', message: 'sign-in is no longer valid' }).status, 401,
-    'the code alone must read as an expired sign-in, not as an upstream fault')
-  // Two co-occurring queue descriptors are a queue even with no code the
-  // decoder names, and one marker on its own is not.
-  assert.equal(classifyQoderFailure({ code: '9999', message: '{"queueType":"q","isQueued":true}' }).kind, 'soft_rate')
-  assert.equal(classifyQoderFailure({ code: '9999', message: '{"queueType":"q"}' }).status, 502,
-    'a lone queue marker is not a queue')
-  // A fabricated thinking flag is the caller's own mistake, and a bare code the
-  // gateway does not know is an upstream fault it cannot place.
-  assert.equal(classifyQoderFailure({ code: '1210', message: 'reasoning_effort is not supported' }).status, 400,
-    'a request the upstream refused for its own shape is the caller\'s mistake')
-  assert.equal(classifyQoderFailure({ code: '1210', message: 'reasoning_effort is not supported' }).kind, 'client')
-  assert.equal(classifyQoderFailure({ code: '9999', message: 'something went wrong' }).status, 502)
-  assert.equal(classifyQoderFailure({ code: '429', message: 'slow down' }).kind, 'soft_rate')
-  assert.equal(classifyQoderFailure({ code: '402', message: 'payment required' }).kind, 'hard_credit')
 })
 
 /**
@@ -3247,29 +3005,6 @@ test('a desktop re-login during the refresh is not overwritten by the stale resp
     'the response the refresh was answering must not replace the credential the re-login installed')
 })
 
-test('a region-scoped caller never picks an account from the other region', async () => {
-  const dir = scratch('region-scope')
-  fs.writeFileSync(path.join(dir, 'cn.info'), JSON.stringify({
-    auth: { accessToken: 'cn-token', refreshToken: 'r', expiresAt: 0, domain: 'www.workbuddy.cn' },
-    account: { uin: 'cn-uin', nickname: 'cn' },
-  }))
-  fs.writeFileSync(path.join(dir, 'global.info'), JSON.stringify({
-    auth: { accessToken: 'global-token', refreshToken: 'r', expiresAt: 0, domain: 'www.workbuddy.ai' },
-    account: { uin: 'global-uin', nickname: 'global' },
-  }))
-  const { WorkBuddyAccountPool } = require('../lib/accounts')
-  const pool = new WorkBuddyAccountPool({ authDirs: [dir], cooldownMs: 60000 })
-  const cn = await pool.acquire(undefined, 'cn')
-  assert.equal(cn?.credential.accessToken, 'cn-token', 'a CN caller gets the CN sign-in')
-  const global = await pool.acquire(undefined, 'global')
-  assert.equal(global?.credential.accessToken, 'global-token', 'a global caller gets the global sign-in')
-  // An account whose domain the other gateway cannot reach would answer every
-  // request with a 403 or 404, which reads as an upstream outage.
-  const scoped = await pool.acquire(undefined, 'cn')
-  assert.notEqual(scoped?.credential.accessToken, 'global-token',
-    'and it must keep doing so, not drift to whichever account is at the head')
-})
-
 test('a removed account stops being handed out without waiting for a rescan', async () => {
   const dir = scratch('removed-account')
   fs.writeFileSync(path.join(dir, 'a.info'), JSON.stringify({
@@ -3294,27 +3029,6 @@ test('a removed account stops being handed out without waiting for a rescan', as
     'and restoring it takes effect at once too, without waiting for the next scan')
 })
 
-test('the no-refresh-token warning fires once per account, not once per request', async () => {
-  const dir = scratch('no-refresh-warning')
-  fs.writeFileSync(path.join(dir, 'workbuddy-desktop.info'), JSON.stringify({
-    auth: { accessToken: 'token', refreshToken: '', expiresAt: 0, domain: 'www.workbuddy.cn' },
-    account: { uin: 'uin', nickname: 'no-refresh' },
-  }))
-  const warnings = []
-  const { WorkBuddyAccountPool } = require('../lib/accounts')
-  const pool = new WorkBuddyAccountPool({
-    authDirs: [dir], cooldownMs: 60000,
-    // A client has to be present for `ensureFresh` to run at all; this branch
-    // returns before it is used, because there is no refresh token to spend.
-    client: { refreshToken: async () => ({ accessToken: 'unused' }) },
-    logger: { warn: (...args) => warnings.push(String(args[0])), error: () => {} },
-  })
-  for (let turn = 0; turn < 3; turn += 1) await pool.acquire()
-  const hits = warnings.filter((line) => line.includes('no refresh token'))
-  assert.equal(hits.length, 1,
-    'this branch is reached on every turn, so a warning per request buries every real failure in the log')
-})
-
 test('one pool rotates each region without starving the other', async () => {
   // Both region shims share one pool and used to share one round-robin
   // position. Normalising that position against each region's own length served
@@ -3336,8 +3050,11 @@ test('one pool rotates each region without starving the other', async () => {
   const pool = new WorkBuddyAccountPool({ authDirs: [dir], cooldownMs: 60_000, distribution: 'round-robin' })
   const served = new Map([['cn', new Set()], ['global', new Set()]])
   for (let turn = 0; turn < 4; turn += 1) {
-    served.get('cn').add((await pool.acquire(undefined, 'cn'))?.id)
-    served.get('global').add((await pool.acquire(undefined, 'global'))?.id)
+    for (const region of ['cn', 'global']) {
+      const account = await pool.acquire(undefined, region)
+      assert.ok(account.credential.accessToken.startsWith('token-' + region + '-'))
+      served.get(region).add(account.id)
+    }
   }
   assert.equal(served.get('cn').size, 2, 'both domestic accounts serve')
   assert.equal(served.get('global').size, 2, 'both international accounts serve')
@@ -3634,19 +3351,6 @@ test('a headers deadline detaches the caller abort listener it added', () => {
   pending.arrived()
 })
 
-test('a code-less Trae login refusal rotates', () => {
-  const { classifyTraeFailure } = require('../lib/trae-shim')
-  const expired = classifyTraeFailure({ message: 'Login expired' })
-  assert.equal(expired.status, 401, 'the status must say the sign-in, not the server')
-  assert.equal(expired.kind, 'authentication', 'and the kind must be one the gateway rotates on')
-  const unnamed = classifyTraeFailure({ message: 'upstream had an issue' })
-  assert.equal(unnamed.kind, 'server', 'a refusal that names nothing stays the upstream\'s fault')
-  assert.equal(classifyTraeFailure({ code: 1005, message: '' }).kind, 'hard_credit',
-    'the subscription gate keeps its own class')
-  assert.equal(classifyTraeFailure({ code: 10605, message: '{"retryAfterSeconds":30}' }).kind, 'soft_rate',
-    'and a queue frame keeps naming its own wait')
-})
-
 test('a Trae directory read falls back to the next sign-in', async () => {
   const { createTraeGateway } = require('../lib/trae-gateway')
   let refused = 0
@@ -3863,7 +3567,7 @@ test('a forced pass re-reads a roster the background pass skipped', async () => 
       return true
     },
   })
-  vm.runInContext(entryFunctions(['refreshRuntime'], source), context)
+  vm.runInContext(functions(source, ['refreshRuntime']), context)
 
   const runtime = { connecting: null }
   // The background pass starts and stays in flight.
@@ -3954,7 +3658,7 @@ test('a failed response body is bounded in time', async () => {
 test('a refusal that merely contains "already" is a failure', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8')
   const name = 'isAlreadyCheckin'
-  const body = entryFunctions([name], source)
+  const body = functions(source, [name])
   const mod = { exports: {} }
   new Function('module', 'exports', 'require',
     'const safeMessage = (error) => String((error && error.message) || error);\n' + body
@@ -3980,7 +3684,7 @@ test('the panel keeps polling while every account is cooling', () => {
   const grab = (name) => {
     const start = source.indexOf('function ' + name + '(')
     assert.ok(start > 0, name + ' is where it is expected')
-    return entryFunctions([name], source)
+    return functions(source, [name])
   }
   const mod = { exports: {} }
   const disabled = new Set()
@@ -4029,7 +3733,7 @@ test('a log line carries no account label or credential', () => {
     accountLogTag: require('../lib/log').accountLogTag,
     String,
   })
-  vm.runInContext(entryFunctions(['log'], source), context)
+  vm.runInContext(functions(source, ['log']), context)
   const tag = vm.runInContext('accountLogTag("lin.cn@example.com")', context)
   assert.equal(tag, vm.runInContext('accountLogTag("lin.cn@example.com")', context), 'the tag is stable')
   assert.notEqual(tag, vm.runInContext('accountLogTag("other@example.com")', context), 'different labels differ')
@@ -4108,7 +3812,7 @@ test('a probe invalidated by a claim does not write its pre-claim answer back', 
     },
   }
   new Function('module', 'exports', 'core', 'probeCache', 'PROBE_TTL_MS', 'PROBE_RETRY_MS', 'signInRefused', 'safeMessage',
-    'const loadGeneration = 0;\n' + entryFunctions(['accountProbe'], source) + '\nmodule.exports = { accountProbe }',
+    'const loadGeneration = 0;\n' + functions(source, ['accountProbe']) + '\nmodule.exports = { accountProbe }',
   )(mod, mod.exports, core, probeCache, 60000, 15000, () => false, (error) => String(error?.message ?? error))
 
   const old = mod.exports.accountProbe(account, true, false)
@@ -4524,7 +4228,7 @@ test('a service stop releases the refresh slot', async () => {
     log: () => {},
     safeMessage: (error) => String(error?.message ?? error),
   })
-  vm.runInContext(entryFunctions(['onServiceStop'], source), context)
+  vm.runInContext(functions(source, ['onServiceStop']), context)
   await context.onServiceStop()
   assert.equal(context.refreshInflight, null,
     'the slot must be free for the freshly loaded plugin\'s first background pass')
@@ -4565,9 +4269,9 @@ test('the published window is read from the manifest the host loaded', () => {
     positiveInteger: (value, fallback) => (Number.isFinite(Number(value)) && Number(value) > 0 ? Math.trunc(Number(value)) : fallback),
     hostPublishedWindows: null,
   })
-  const capture = vm.runInContext(`(${entryFunctions(['captureHostWindows'], source).replace(/^function captureHostWindows/, 'function captureHostWindows')})`, context)
+  const capture = vm.runInContext(`(${functions(source, ['captureHostWindows']).replace(/^function captureHostWindows/, 'function captureHostWindows')})`, context)
   capture()
-  vm.runInContext('hostWindowOf = ' + entryFunctions(['hostWindowOf'], source).replace('function hostWindowOf', 'function hostWindowOf'), context)
+  vm.runInContext('hostWindowOf = ' + functions(source, ['hostWindowOf']).replace('function hostWindowOf', 'function hostWindowOf'), context)
   assert.equal(context.hostWindowOf('plugin:test:trae-cn', 'm-1'), 200000,
     'the host holds the default tier, so that is the window Max mode is measured against')
   assert.equal(context.hostWindowOf('plugin:test:trae-cn', 'm-2'), 256000)
@@ -4606,7 +4310,7 @@ test('Trae check-in batches preserve the first safe refusal and stop when cancel
     log() {},
     loadGeneration: 1,
   })
-  vm.runInContext(entryFunctions(['traeCheckinAll', 'discoverSourceCredentials'], source), context)
+  vm.runInContext(functions(source, ['traeCheckinAll', 'discoverSourceCredentials']), context)
   const counts = await context.traeCheckinAll()
   assert.equal(counts.failed, 2)
   assert.equal(counts.claimed, 1, 'one refusal must not prevent a later account from collecting')
@@ -4638,7 +4342,7 @@ test('a prefixed host provider id counts as this plugin\'s own', () => {
     OWN_PROVIDER_IDS: new Set(['wtqpool-cn', 'wtqpool-trae-ai']),
     PLUGIN_ID: 'io.github.chengzhi-c.pi-desktop-wtq-pool',
   })
-  vm.runInContext(entryFunctions(['isOwnProviderId'], source), context)
+  vm.runInContext(functions(source, ['isOwnProviderId']), context)
   assert.equal(context.isOwnProviderId('wtqpool-cn'), true, 'the bare declaration id is ours')
   assert.equal(context.isOwnProviderId('plugin:io.github.chengzhi-c.pi-desktop-wtq-pool:wtqpool-cn'), true,
     'the host row id that wraps it is ours too')

@@ -883,14 +883,28 @@ test('the account watcher runs only while WorkBuddy has an enabled region', () =
   }
 })
 
-test('source declarations retain provider IDs, thinking defaults and request support', () => {
+test('fresh and retained model groups use short names with stable provider IDs', t => {
+  const entry = loadEntry()
+  t.after(entry.cleanup)
+  const groups = entry.read(`[
+    descriptorFor('cn'), descriptorFor('global'), descriptorForTrae('cn'), descriptorForTrae('ai'),
+    descriptorForQoder('cn'), descriptorForQoder('global'),
+  ]`)
+  assert.deepEqual(Array.from(groups, ({ id, name }) => [id, name]), [
+    ['wtqpool-cn', 'WB CN'], ['wtqpool-global', 'WB Intl'],
+    ['wtqpool-trae-cn', 'Trae CN'], ['wtqpool-trae-ai', 'Trae Intl'],
+    ['wtqpool-qoder-cn', 'Qoder CN'], ['wtqpool-qoder-global', 'Qoder Intl'],
+  ])
+  const retain = entry.read('warmingDescriptor')
+  for (const group of groups) {
+    const saved = { ...group, name: 'Old group name', models: [{ id: 'saved-model' }] }
+    assert.deepEqual({ ...retain(saved) }, { ...saved, name: group.name })
+  }
+})
+
+test('source declarations retain thinking defaults and request support', () => {
   const entry = loadEntry()
   try {
-    const ids = entry.read(`[
-      descriptorFor('cn'), descriptorFor('global'), descriptorForTrae('cn'), descriptorForTrae('ai'),
-      descriptorForQoder('cn'), descriptorForQoder('global'),
-    ].map(row => row.id)`)
-    assert.deepEqual(Array.from(ids), ['wtqpool-cn', 'wtqpool-global', 'wtqpool-trae-cn', 'wtqpool-trae-ai', 'wtqpool-qoder-cn', 'wtqpool-qoder-global'])
     entry.read('settings = ' + JSON.stringify({
       modelSelection: {
         'trae:cn': { overrides: { 'kimi-k3': { thinkingLevels: ['high', 'low'], defaultThinkingLevel: 'high' } } },
@@ -1397,4 +1411,43 @@ test('account preference survives a competing panel choice while the former acco
     assert.deepEqual(json(entry.getSettingsDocument().preferredAccountIds), { cn: 'new', global: 'other' })
     assert.equal(entry.read('pick'), 'new')
   })
+})
+
+test('a rescan retired by reload stops before detecting the replacement activation', async t => {
+  for (const stage of ['accounts', 'gateways', 'sources', 'trae', 'qoder', 'source-models', 'workbuddy-models', 'document']) {
+    await t.test(stage, async t => {
+      const entry = loadEntry()
+      t.after(() => entry.cleanup())
+      const entered = Promise.withResolvers(), release = Promise.withResolvers()
+      entry.read(`settings = {}; serviceStopped = false;
+        globalThis.steps = [];
+        core.pool = { clear() {}, rescan: async () => step('accounts') };
+        startRuntimes = async () => step('gateways');
+        refreshSourceAccounts = async () => step('sources');
+        reconcileTraeGateways = async () => step('trae');
+        reconcileQoderGateways = async () => step('qoder');
+        warmSourceDirectory = async () => step('source-models');
+        refreshRuntime = async () => step('workbuddy-models');
+        syncDeclaration = () => ({ ok: true });
+        statusDocument = async ({ allowNetwork }) => {
+          if (allowNetwork) await step('document');
+          return { accounts: [] };
+        };
+        refreshNeeded = () => false;`)
+      entry.read('globalThis').step = async name => {
+        entry.read('steps').push(name)
+        if (name === stage) { entered.resolve(); await release.promise }
+      }
+      entry.read(`traeGateways.set('cn', { gateway: { close: async () => {} } });
+        runtimes.set('cn', { region: 'cn', shim: { close: async () => {} } });`)
+      const pending = entry.read('onPanelInvoke')('xd.rescan')
+      await entered.promise
+      await entry.read('onUnload()')
+      entry.read('steps.length = 0; serviceStopped = false')
+      release.resolve()
+      const answer = await pending
+      assert.deepEqual(Array.from(entry.read('steps')), [])
+      assert.equal(answer.stale, true)
+    })
+  }
 })
