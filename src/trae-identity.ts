@@ -28,6 +28,13 @@ export interface TraeIdentityReadOptions {
   env?: NodeJS.ProcessEnv
 }
 
+/** Stable 16-digit device number for Trae's per-account check-in mode. */
+export function traeCheckinDeviceIdOf(identity: Pick<TraeIdentity, 'deviceId'>, accountId: string): string {
+  const digest = createHash('sha256').update(`trae-checkin\0${identity.deviceId}\0${accountId}`).digest()
+  const value = BigInt(`0x${digest.subarray(0, 8).toString('hex')}`)
+  return String(1_000_000_000_000_000n + value % 9_000_000_000_000_000n)
+}
+
 function nonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 }
