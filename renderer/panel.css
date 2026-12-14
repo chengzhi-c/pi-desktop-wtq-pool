@@ -910,7 +910,11 @@ button.icon-only, .icon-only { min-width: 32px; min-height: 32px; padding: 6px; 
 }
 .growth-destination select:hover { border-color: color-mix(in srgb, var(--xd-muted) 45%, var(--xd-border)); }
 .growth-destination select:focus-visible { border-color: var(--xd-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--xd-accent) 16%, transparent); }
-.growth-destination option { padding: 7px 10px; }
+.growth-destination option {
+  padding: 7px 10px;
+  background: var(--xd-bg);
+  color: var(--xd-fg);
+}
 .growth-depart {
   display: inline-flex;
   align-items: center;
