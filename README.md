@@ -91,7 +91,7 @@ node .\tools\import-signins.cjs --data $pluginData --from $accountFile
 
 PI-Desktop 将「关闭思考」和「省略」编码为相同请求；Qoder 可关闭思考的模型将两者均按关闭处理。
 
-PI-Desktop 0.24.0-beta.1 会忽略 WorkBuddy 的 DeepSeek 思考档位；该功能需要宿主支持插件的思考参数能力声明。
+PI-Desktop 0.25.0-beta.4 起支持插件声明的思考参数能力，WTQ Pool 已为 WorkBuddy DeepSeek 模型声明该能力。PI-Desktop 0.24.0-beta.1 会忽略所选思考档位。
 
 ### 账号切换与恢复
 
@@ -143,7 +143,7 @@ PI-Desktop 不提供系统级沙箱。网关只监听 `127.0.0.1`，同机进程
 令牌仅发送至以下主机：
 
 - WorkBuddy：`copilot.tencent.com`、`www.codebuddy.cn`、`www.codebuddy.ai`、`www.workbuddy.ai`
-- Trae：登录对象指定的 HTTPS `trae.cn` / `trae.com.cn` / `trae.ai` 子域用于续期；对话和额度使用 `api.trae.cn`、`solo.trae.cn`、`trae-api-cn.mchost.guru`、`coresg-normal.trae.ai`、`growsg-normal.trae.ai`
+- Trae：登录对象指定的 HTTPS `trae.cn` / `trae.com.cn` / `trae.ai` 域名或子域用于续期；对话和额度使用 `api.trae.cn`、`solo.trae.cn`、`trae-api-cn.mchost.guru`、`coresg-normal.trae.ai`、`growsg-normal.trae.ai`
 - Qoder：浏览器授权使用 `qoder.cn` / `qoder.com`；令牌与模型请求使用 `gateway.qoder.com.cn`、`openapi.qoder.com.cn`、`api3.qoder.sh`、`openapi.qoder.sh`
 
 ## 预览

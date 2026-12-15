@@ -91,7 +91,7 @@ Expand an account in the growth centre to see this month’s login status. Green
 
 PI encodes thinking **Off** and **Omit** identically; both disable thinking on Qoder models that support turning it off.
 
-PI-Desktop 0.24.0-beta.1 ignores the selected thinking level for WorkBuddy DeepSeek models; this requires host support for plugin-declared reasoning-effort capabilities.
+PI-Desktop 0.25.0-beta.4 supports plugin-declared reasoning-effort capabilities, which WTQ Pool declares for WorkBuddy DeepSeek models. PI-Desktop 0.24.0-beta.1 ignores the selected level.
 
 ### Failover and recovery
 
@@ -143,7 +143,7 @@ PI-Desktop does not sandbox plugin processes at the OS level. Gateways listen on
 Tokens are sent only to these hosts:
 
 - WorkBuddy: `copilot.tencent.com`, `www.codebuddy.cn`, `www.codebuddy.ai`, `www.workbuddy.ai`
-- Trae: renewal uses the credential’s HTTPS `trae.cn` / `trae.com.cn` / `trae.ai` subdomain; chat and usage use `api.trae.cn`, `solo.trae.cn`, `trae-api-cn.mchost.guru`, `coresg-normal.trae.ai`, `growsg-normal.trae.ai`
+- Trae: renewal uses the credential’s HTTPS `trae.cn` / `trae.com.cn` / `trae.ai` domain or subdomain; chat and usage use `api.trae.cn`, `solo.trae.cn`, `trae-api-cn.mchost.guru`, `coresg-normal.trae.ai`, `growsg-normal.trae.ai`
 - Qoder: browser authorization uses `qoder.cn` / `qoder.com`; token and model requests use `gateway.qoder.com.cn`, `openapi.qoder.com.cn`, `api3.qoder.sh`, `openapi.qoder.sh`
 
 ## Preview

@@ -228,14 +228,18 @@ async function discoverSourceCredentials(source, regions) {
   for (const region of active) sourceCredentialReads.set(sourceRegionKey(source, region), sequence);
   const found = source === "trae" ? await discoverTraeCredentials(undefined, active) : await discoverQoderCredentials(undefined, active);
   if (generation !== loadGeneration || signal.aborted) return { credentials: [], failures: [] };
-  const allowed = item => active.includes(source === "trae" ? traeRegionOfCredential(item) : item.region);
   const credentials = dataPath === "" ? found.credentials : await sourceSignInStore().discover(source, found.credentials, active, signal);
   if (generation !== loadGeneration || signal.aborted) return { credentials: [], failures: [] };
   const currentRegions = active.filter(region => sourceCredentialReads.get(sourceRegionKey(source, region)) === sequence);
+  const activeCredentials = credentials.filter(credential => active.includes(
+    source === "trae" ? traeRegionOfCredential(credential) : credential.region,
+  ));
+  const currentCredentials = activeCredentials.filter(credential => currentRegions.includes(
+    source === "trae" ? traeRegionOfCredential(credential) : credential.region,
+  ));
   const live = new Set();
-  for (const credential of credentials) {
+  for (const credential of currentCredentials) {
     const region = source === "trae" ? traeRegionOfCredential(credential) : credential.region;
-    if (!currentRegions.includes(region)) continue;
     const id = source === "trae" ? traeAccountId(credential) : qoderAccountId(credential);
     const key = accountStateKey(source, region, id);
     live.add(key);
@@ -248,7 +252,12 @@ async function discoverSourceCredentials(source, regions) {
   for (const key of sourceCredentialTokens.keys()) {
     if (currentRegions.some(region => key.startsWith(sourceRegionKey(source, region) + "\n")) && !live.has(key)) sourceCredentialTokens.delete(key);
   }
-  return { credentials, failures: found.failures.filter(allowed) };
+  return {
+    credentials: activeCredentials,
+    failures: found.failures.filter(failure => active.includes(
+      source === "trae" ? traeRegionOfCredential(failure) : failure.region,
+    )),
+  };
 }
 
 /**
@@ -3296,6 +3305,7 @@ async function refreshAll(reason, force, afterChange = false) {
 let traeAccountRows = [];
 let qoderAccountRows = [];
 let sourceAccountsReadSequence = 0;
+let qoderProbeStart = 0;
 const sourceRowReads = new WeakMap();
 /** Disambiguated labels by `region + "\n" + user id`, so a gateway that only has
  *  a credential names the same row the panel does. Reset on every activation. */
@@ -3549,21 +3559,10 @@ async function refreshSourceAccounts(generation = loadGeneration) {
       const found = await discoverSourceCredentials("qoder", regions);
       if (!current()) return;
       const allLabels = uniqueSourceLabels(found.credentials, qoderBaseLabel, (credential) => credential.userID);
-      const rows = [];
-      // Qoder's probes are paced on purpose, so this one cannot read at once the
-      // way Trae's does; it is bounded instead. Past the deadline a row keeps
-      // the figures it already has rather than the list being dropped whole.
-      const deadline = Date.now() + SOURCE_ACCOUNTS_BUDGET_MS;
-      for (const [index, credential] of found.credentials.entries()) {
-        if (!current()) return;
-        if (index > 0) {
-          await delay(QODER_PROBE_DELAY_MS);
-          if (!current()) return;
-        }
+      const rows = found.credentials.map((credential, index) => {
         const id = qoderAccountId(credential);
         const row = qoderAccountRows.find((entry) => entry.id === id) || { id, region: credential.region };
-        const label = allLabels[index];
-        row.label = label;
+        row.label = allLabels[index];
         row.managed = credential.managed === true;
         row.local = credential.local === true;
         row.refreshError = credential.refreshError;
@@ -3571,8 +3570,28 @@ async function refreshSourceAccounts(generation = loadGeneration) {
         row.email = credential.email;
         row.expiresAt = credential.expiresAtMs;
         row.expired = sourceCredentialExpired(credential, now);
-        if (Date.now() < deadline) await refreshSourceRow("qoder", credential, row, current);
-        rows.push(row);
+        return row;
+      });
+      // Qoder's probes are paced on purpose, so this one cannot read at once the
+      // way Trae's does; it is bounded instead. Past the deadline a row keeps
+      // the figures it already has rather than the list being dropped whole.
+      const deadline = Date.now() + SOURCE_ACCOUNTS_BUDGET_MS;
+      let probed = 0;
+      while (probed < found.credentials.length) {
+        if (!current()) return;
+        if (probed > 0) {
+          if (deadline - Date.now() <= QODER_PROBE_DELAY_MS) break;
+          await delay(QODER_PROBE_DELAY_MS);
+          if (!current()) return;
+          if (Date.now() >= deadline) break;
+        }
+        const index = qoderProbeStart % found.credentials.length;
+        const credential = found.credentials[index];
+        const row = rows[index];
+        if (Date.now() >= deadline) break;
+        qoderProbeStart = (index + 1) % found.credentials.length;
+        probed += 1;
+        await refreshSourceRow("qoder", credential, row, current);
       }
       const labels = uniqueSourceLabels(found.credentials, qoderBaseLabel, (credential) => credential.userID);
       rows.forEach((row, index) => { row.label = labels[index]; });
