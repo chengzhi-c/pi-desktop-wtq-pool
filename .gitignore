@@ -22,9 +22,13 @@ desktop.ini
 # files one `git add .` away from being committed.
 signins/
 source-signins/
+/doubao-work/
+/fallback-smoke-profile/
 *.info
 credentials-archive.json
 checkin-slots.json
+doubao-work-user.json
+doubao-work-user.json.tmp
 doctor.txt
 settings.json
 deleted-signins.json

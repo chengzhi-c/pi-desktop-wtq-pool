@@ -15,6 +15,9 @@ const entryPoints = readdirSync(srcDir)
   .filter(name => name.endsWith('.ts'))
   .sort()
   .map(name => join(srcDir, name))
+const loginEntry = join(srcDir, 'doubao-login.ts')
+const schemaEntry = join(srcDir, 'doubao-tool-schema.ts')
+const bundledEntries = [loginEntry, schemaEntry]
 
 if (entryPoints.length === 0) {
   console.error('build: no TypeScript sources found in src/')
@@ -25,7 +28,7 @@ const outDir = check ? mkdtempSync(join(tmpdir(), 'wtq-pool-build-')) : libDir
 
 try {
   esbuild.buildSync({
-    entryPoints,
+    entryPoints: entryPoints.filter(file => !bundledEntries.includes(file)),
     outdir: outDir,
     bundle: false,
     format: 'cjs',
@@ -34,6 +37,22 @@ try {
     tsconfigRaw: '{}',
     sourcemap: false,
     logLevel: 'warning',
+    absWorkingDir: root,
+  })
+  esbuild.buildSync({
+    entryPoints: bundledEntries,
+    outdir: outDir,
+    bundle: true,
+    minify: true,
+    keepNames: true,
+    external: ['./loopback', './doubao-sse', 'bufferutil', 'utf-8-validate'],
+    format: 'cjs',
+    platform: 'node',
+    target: 'node20',
+    tsconfigRaw: '{}',
+    sourcemap: false,
+    logLevel: 'warning',
+    absWorkingDir: root,
   })
 
   const names = entryPoints.map(file => `${basename(file, '.ts')}.js`)

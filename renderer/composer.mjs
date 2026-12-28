@@ -43,6 +43,8 @@ const CSS = `
    are restated for the table, so the row follows the popup's own type and a long
    account name is bounded by the cell instead of stretching the panel. */
 .xd-points-table .xd-points-btn{font-size:inherit;line-height:inherit;padding:0;max-width:250px}
+.xd-points-name{overflow:hidden;text-overflow:ellipsis}
+.xd-points-enable{color:#4f9f7c;flex:none}
 /* The selected row's name is a disabled button. The hosts disagree about how to
    dim one - PI-Desktop has a global button:disabled rule that fades it, DeepSeek
    Harness has none - so the fade is stated here and both read the same. */
@@ -81,7 +83,9 @@ const WORDS = {
     planQuota: "套餐", addOnQuota: "资源包", credits: "积分",
     never: "不过期", monthly: "月度",
     title: "账号积分", account: "账号", balance: "积分",
+    newChat: "新会话", automatic: "自动选择", enable: "启用并切换",
     refresh: "刷新积分", refreshing: "正在刷新…",
+    switching: "切换中…",
     refused: "无法使用此账号。请刷新后重试。",
     saved: "已设为优先账号。积分面板恢复后自动生效。",
     unavailable: "账号已设为优先，但当前不可用（冷却或已停用）。恢复后自动生效。",
@@ -90,7 +94,9 @@ const WORDS = {
     planQuota: "Plan", addOnQuota: "Add-on", credits: "Credits",
     never: "never expires", monthly: "monthly",
     title: "Account credits", account: "Account", balance: "Credits",
+    newChat: "New chat", automatic: "Auto-select", enable: "Enable & switch",
     refresh: "Refresh credits", refreshing: "Refreshing…",
+    switching: "Switching…",
     refused: "This account cannot be used. Refresh and try again.",
     saved: "Set as the preferred account. It will take effect when the credits panel recovers.",
     unavailable: "Set as the preferred account, but it is currently unavailable (cooling down or disabled). It will take effect when available.",
@@ -155,6 +161,7 @@ function ComposerPoints() {
   // described and eventually contradicted the active dot beside it.
   const [errorFor, setErrorFor] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [, setLocale] = useState(currentLocale());
   const W = words();
   const rootRef = useRef(null);
@@ -189,11 +196,13 @@ function ComposerPoints() {
     setError("");
     setErrorFor("");
     setRefreshing(false);
+    setBusy(false);
     if (!host || chip === "") return undefined;
     let stop = false;
     let timer = 0;
     let request = 0;
     let startedAt = null;
+    let lastVisibleRefresh = 0;
     // A cold balance or failed relay read gets one bounded burst of fast polls.
     const schedule = (retrySoon) => {
       startedAt = retrySoon ? (startedAt ?? Date.now()) : null;
@@ -209,7 +218,8 @@ function ComposerPoints() {
           const show = next?.enabled !== false && next?.show === true;
           setData(show ? next : null);
           if (!show) setOpen(false);
-          schedule(next?.enabled !== false && next?.ours === true && typeof next.total !== "number");
+          schedule(next?.ours === true && (typeof next.contextWindow !== "number"
+            || next?.enabled !== false && next?.show === true && typeof next.total !== "number"));
         })
         .catch(() => {
           if (stop || current !== request) return;
@@ -219,8 +229,25 @@ function ComposerPoints() {
         });
     };
     restartPollRef.current = () => { clearTimeout(timer); startedAt = null; pull(); };
+    const refreshWhenVisible = () => {
+      if (document.hidden === true) return;
+      const now = Date.now();
+      if (now - lastVisibleRefresh < 250) return;
+      lastVisibleRefresh = now;
+      restartPollRef.current();
+    };
+    window.addEventListener("focus", refreshWhenVisible);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
     pull();
-    return () => { stop = true; clearTimeout(timer); restartPollRef.current = () => {}; };
+    return () => {
+      stop = true;
+      // Invalidate pending refresh and switch callbacks if the chip hasn't already changed.
+      if (chipRef.current.chip === chip) chipRef.current = { chip };
+      clearTimeout(timer);
+      window.removeEventListener("focus", refreshWhenVisible);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+      restartPollRef.current = () => {};
+    };
   }, [chip]);
 
   // A cooling account recovers by itself, so the notice that named it has to go
@@ -275,9 +302,16 @@ function ComposerPoints() {
         transform: opensAbove ? "translateY(-100%)" : undefined,
       });
     };
+    const onScroll = ({ target }) => {
+      if (target === window || target.contains(rootRef.current)) placePanel();
+    };
     placePanel();
     window.addEventListener("resize", placePanel);
-    return () => window.removeEventListener("resize", placePanel);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("resize", placePanel);
+      window.removeEventListener("scroll", onScroll, true);
+    };
   }, [open, data]);
 
   const h = React.createElement;
@@ -286,12 +320,17 @@ function ComposerPoints() {
   // rule, and an empty pill was left sitting in the composer. The outer span
   // stays mounted either way - the observer above reads the selected model
   // from it.
+  const multi = data?.source === "doubao-work" && data.accounts?.length > 1;
+  const title = multi ? W.newChat + " · " + W.title : W.title;
   const button = data === null ? null : h("button", {
     type: "button",
     className: "xd-points-btn",
-    title: W.title,
+    title,
     "aria-expanded": open,
-    onClick: () => setOpen((value) => !value),
+    onClick: () => {
+      if (!open && data.source === "doubao-work") restartPollRef.current();
+      setOpen(!open);
+    },
   },
     h("span", { className: "xd-points-mark", "aria-hidden": "true" }),
     chipText(data),
@@ -304,17 +343,17 @@ function ComposerPoints() {
           className: "xd-points-panel",
           ref: panelRef,
           role: "dialog",
-          "aria-label": W.title,
+          "aria-label": title,
           style: place,
         },
         h("div", { className: "xd-points-bar" },
-          h("span", null, W.title),
+          h("span", null, title),
           h("button", {
             type: "button",
             className: "xd-points-refresh",
-            disabled: refreshing,
+            disabled: refreshing || busy,
             onClick: () => {
-              if (!host || refreshing) return;
+              if (!host || refreshing || busy) return;
               setRefreshing(true);
               setError("");
               const requestedChip = chipRef.current;
@@ -335,8 +374,10 @@ function ComposerPoints() {
             },
           }, refreshing ? W.refreshing : W.refresh),
         ),
+        busy ? h("p", { role: "status" }, W.switching) : null,
         error ? h("p", { role: "alert" }, error) : null, accountTable(h, data, (account) => {
-          if (!host || account.active === true) return;
+          if (!host || busy || (account.preferred && !account.needsModel)) return;
+          setBusy(true);
           setError("");
           setErrorFor("");
           const requestedChip = chipRef.current;
@@ -380,36 +421,42 @@ function ComposerPoints() {
             setOpen(false);
           }).catch((failure) => {
             if (chipRef.current === requestedChip) setError(String(failure && failure.message ? failure.message : failure));
+          }).finally(() => {
+            if (chipRef.current === requestedChip) setBusy(false);
           });
-        }))
+        }, busy))
       : null,
   );
 }
 
-/**
- * The number alone.
- *
- * Naming the source beside it (`WorkBuddy 国内 · 12,345`) pushed the chip past
- * the width the composer gives it, and the text was ellipsised before the
- * balance - the one thing it exists to say - could be read. Which account the
- * number belongs to is what the panel behind the click answers.
- */
 function chipText(data) {
   return typeof data.total === "number" ? formatCredits(data.total) : "—";
 }
 
-function accountTable(h, data, onPick) {
+function accountTable(h, data, onPick, busy) {
   const W = words();
   const qoder = data.source === "qoder";
-  const rows = (data.accounts || []).map((account) => h("tr", {
-    key: account.id || account.label,
+  let accounts = data.accounts || [];
+  const showAutomatic = accounts.length > 1 || accounts[0]?.preferred === true;
+  if (data.source === "doubao-work" && showAutomatic) {
+    if (data.automatic) accounts = accounts.map(account => ({ ...account, active: false }));
+    const label = data.automatic && data.label ? W.automatic + " · " + data.label : W.automatic;
+    accounts = [{ id: "", label, active: data.automatic, preferred: data.automatic, total: data.automatic ? data.total : undefined }, ...accounts];
+  } else if (showAutomatic) {
+    accounts = [{ id: "", label: W.automatic, active: data.automatic, preferred: data.automatic }, ...accounts];
+  }
+  const rows = accounts.map((account) => h("tr", {
+    key: account.id ?? account.label,
     className: "xd-points-row" + (account.active ? " is-active" : ""),
+    onClick: () => onPick(account),
   },
     h("td", null,
       account.active ? h("span", { className: "xd-points-dot", "aria-hidden": "true" }) : null,
       // The name is bounded by the cell, so a long one is ellipsised rather than
       // stretching the panel; the full value stays reachable on hover.
-      h("button", { type: "button", className: "xd-points-btn", title: account.label || "", disabled: account.active === true, onClick: () => onPick(account) }, account.label)),
+      h("button", { type: "button", className: "xd-points-btn", title: account.label || "", "aria-current": account.preferred === true ? "true" : undefined, disabled: busy || (account.preferred && !account.needsModel) },
+        h("span", { className: "xd-points-name" }, account.label),
+        account.needsModel ? h("span", { className: "xd-points-enable" }, W.enable) : null)),
     h("td", null,
       typeof account.total === "number" ? formatCredits(account.total) : (account.plan || "—"),
       qoder && Array.isArray(account.packages)

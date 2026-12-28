@@ -27,4 +27,4 @@ registerHooks({
   },
 })
 
-module.exports = { root, transpile }
+module.exports = { root }

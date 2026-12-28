@@ -1,8 +1,8 @@
 {
   "name": "pi-desktop-wtq-pool",
-  "version": "1.4.8",
+  "version": "1.4.9",
   "private": true,
-  "description": "将本机 WorkBuddy、Trae、Qoder 桌面登录接入 PI-Desktop，并在账号不可用时自动切换。",
+  "description": "将 WorkBuddy、Trae、Qoder 桌面登录和豆包工作账号接入 PI-Desktop。",
   "author": "chengzhi-c",
   "homepage": "https://github.com/chengzhi-c/pi-desktop-wtq-pool",
   "repository": {
@@ -15,16 +15,21 @@
   "license": "MIT",
   "scripts": {
     "build": "node build.mjs",
+    "pack": "node build.mjs && node pack.mjs",
     "typecheck": "tsc --noEmit",
     "pretest": "node build.mjs",
     "test": "node --test --test-timeout=60000 \"tests/*.test.cjs\""
   },
   "devDependencies": {
     "@types/node": "^22.20.5",
+    "@types/ws": "^8.18.2",
+    "ajv-formats": "3.0.1",
     "esbuild": "^0.25.9",
-    "typescript": "^5.9.3"
+    "json-schema-library": "11.6.16",
+    "typescript": "^5.9.3",
+    "ws": "^8.23.4"
   },
   "engines": {
-    "node": ">=20.11"
+    "node": ">=20.15"
   }
 }

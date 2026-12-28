@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "id": "io.github.chengzhi-c.pi-desktop-wtq-pool",
   "name": "WTQ Pool",
-  "version": "1.4.8",
-  "description": "将本机 WorkBuddy、Trae、Qoder 桌面登录接入 PI-Desktop，并在账号不可用时自动切换。",
+  "version": "1.4.9",
+  "description": "将本机 WorkBuddy、Trae、Qoder 桌面登录及豆包工作接入 PI-Desktop。",
   "author": "chengzhi-c (PI-Desktop port of XDTrees/dsh-workbuddy-xdpool)",
   "license": "MIT",
   "homepage": "https://github.com/chengzhi-c/pi-desktop-wtq-pool",
@@ -36,16 +36,16 @@
   "i18n": {
     "en": {
       "name": "WTQ Pool",
-      "description": "Connects local WorkBuddy, Trae and Qoder desktop sign-ins to PI-Desktop and switches accounts when one becomes unavailable.",
-      "safetyNotes": "Reads local WorkBuddy, Trae and Qoder sign-ins and provider and model names for the composer credit readout. Chat content and the selected vendor's account and device identifiers (account UID, machine ID, device ID) are sent to that vendor. WorkBuddy desktop sign-ins found during scans and sign-ins added in the panel are archived in plugin data. Saved Trae and Qoder accounts are stored and renewed in source-signins/. The archives contain usable access and refresh tokens and rely on OS file permissions. On Windows, uninstall registry entries may be read to locate WorkBuddy. On macOS, Qoder's login Keychain may prompt for access; decryption keys remain in memory. Tokens are sent only to: copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai, api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai (renewal also uses the credential's HTTPS trae.cn / trae.com.cn / trae.ai domain or subdomain), gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh. All upstream requests, including live SSE, use Node fetch in the plugin utility process and bypass PI-Desktop net.fetch permission, domain allowlist, egress audit and configured network proxy. Local processes can call the 127.0.0.1 gateways and consume account credits."
+      "description": "Connects local WorkBuddy, Trae and Qoder desktop sign-ins and Doubao Work to PI-Desktop.",
+      "safetyNotes": "Reads local WorkBuddy, Trae and Qoder sign-ins and provider and model names for the composer credit readout. Doubao Work opens an isolated browser window to the official sign-in page. Users can choose a method currently offered there, such as phone verification or QR sign-in. The plugin reads session data from that temporary browser, verifies the account and encrypts the session with AES-256-GCM in the plugin data directory. Official sign-in uses accounts.doubao.com and www.doubao.com. Model, chat, credit and check-in requests send that session to www.doubao.com. Image bytes are uploaded with Doubao temporary credentials to hosts under byteimg.com, bytedance.com, bytedancevod.com, bytecdn.cn, volces.com or doubao.com. Sign-in and check-in use a compatible Chromium browser, with DOUBAO_BROWSER_PATH available for an explicit browser path. Conversation content and the selected vendor account and device identifiers are sent to that vendor. Doubao task requests also send the computer’s hostname and the absolute path of a temporary workspace to www.doubao.com. The path may contain the system username. When tools are enabled, tool names, descriptions, parameter JSON Schemas and annotations such as defaults, examples and comments are sent to www.doubao.com with the prompt. WorkBuddy desktop sign-ins found during scans and sign-ins added in the panel are archived in plugin data. Saved Trae and Qoder accounts are stored and renewed in source-signins/. These archives contain usable access and refresh tokens and rely on OS file permissions. Trae refresh tokens are sent to the validated HTTPS credential host under trae.cn, trae.com.cn or trae.ai. On Windows, uninstall registry entries may be read to locate WorkBuddy. On macOS, the local WorkBuddy binary may run without signature verification to read its decryption key. Reading Qoder login Keychain may prompt for access; decryption keys remain in memory. WorkBuddy, Trae and Qoder tokens are sent only to copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai, api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai, and gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh. Non-Doubao upstream requests, including live SSE, use Node fetch in the plugin utility process and bypass PI-Desktop net.fetch permission, domain allowlist, egress audit and configured network proxy. Doubao Work requests use Node fetch with the saved browser session. An explicit 710022004 stops generation. For this error, the plugin may retry account verification, model catalog, credit and check-in status queries, image upload preparation, and local task acknowledgments, result uploads and completion notices once on the official site in a temporary headless browser. The browser profile is deleted after the request. Local processes can call the 127.0.0.1 gateways and consume account credits."
     },
     "zh-CN": {
       "name": "WTQ Pool",
-      "description": "将本机 WorkBuddy、Trae、Qoder 桌面登录接入 PI-Desktop，并在账号不可用时自动切换。",
-      "safetyNotes": "读取本机 WorkBuddy、Trae、Qoder 登录信息，以及用于输入框积分读数的提供商和模型名称。对话内容及所选厂商的账号与设备标识（账号 UID、机器码、设备 ID）会发送给该厂商。扫描到的 WorkBuddy 桌面登录和面板添加的登录都会归档到插件数据目录。已保存的 Trae、Qoder 账号在 source-signins/ 中存储和续期。归档含可用的访问令牌和刷新令牌，由系统文件权限保护。Windows 下可能读取卸载注册表项以定位 WorkBuddy。macOS 下读取 Qoder 登录钥匙串时，系统可能请求授权；解密密钥仅保留在内存。令牌仅发往：copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai、api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai（续期也使用凭证指定的 HTTPS trae.cn / trae.com.cn / trae.ai 域名或子域）、gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh。所有上游请求（含实时 SSE）均由插件工具进程中的 Node fetch 发送，不经过 PI-Desktop 的 net.fetch 权限、域名白名单、出网审计或已配置的网络代理。同机进程可调用 127.0.0.1 上的网关并消耗账号额度。"
+      "description": "将本机 WorkBuddy、Trae、Qoder 桌面登录及豆包工作接入 PI-Desktop。",
+      "safetyNotes": "读取本机 WorkBuddy、Trae 和 Qoder 登录信息，并读取输入框积分所需的提供商和模型名称。豆包工作会打开隔离的浏览器窗口并进入官方登录页，用户可选择页面当前提供的方式，例如手机号验证码或扫码。插件从该临时浏览器读取会话、核验账号，并将网页会话使用 AES-256-GCM 加密保存在插件数据目录。官方登录使用 accounts.doubao.com 与 www.doubao.com。模型、对话、积分和签到请求将会话发送至 www.doubao.com。图片字节使用豆包短期凭据上传到 byteimg.com、bytedance.com、bytedancevod.com、bytecdn.cn、volces.com 或 doubao.com 域名下的主机。登录和签到使用兼容的 Chromium 浏览器，也可用 DOUBAO_BROWSER_PATH 指定浏览器路径。对话内容及所选厂商账号与设备标识会发送给对应厂商。豆包任务请求还会向 www.doubao.com 发送本机主机名和临时工作目录的绝对路径，路径可能包含系统用户名。启用工具时，工具名、描述、参数 JSON Schema 以及默认值、示例、注释等标注会随提示词发送至 www.doubao.com。扫描到的 WorkBuddy 桌面登录和面板添加的登录都会归档到插件数据目录。已保存的 Trae、Qoder 账号在 source-signins/ 中存储和续期。归档含可用的访问令牌和刷新令牌，由系统文件权限保护。Trae 刷新令牌会发送至凭据指定的 HTTPS trae.cn、trae.com.cn 或 trae.ai 域名及其子域。Windows 下可能读取卸载注册表项以定位 WorkBuddy。macOS 下可能运行本机 WorkBuddy 程序读取解密密钥且不校验签名；读取 Qoder 登录钥匙串时，系统可能请求授权；解密密钥仅保留在内存。WorkBuddy、Trae 和 Qoder 令牌仅发往 copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai、api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai、gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh。除豆包外的上游请求（含实时 SSE）由插件工具进程中的 Node fetch 发送，不经过 PI-Desktop 的 net.fetch 权限、域名白名单、出网审计或已配置的网络代理。豆包工作请求通过 Node fetch 使用保存的网页登录会话。豆包生成请求遇到 710022004 时会停止。账号核验、模型目录查询、积分查询、签到状态查询、图片上传准备以及本机任务的消息确认、结果上传和完成通知明确返回该错误时，插件可通过临时无头浏览器中的官方页面重试一次，请求结束后清理临时配置目录。同机进程可调用 127.0.0.1 上的网关并消耗账号额度。"
     }
   },
-  "safetyNotes": "Reads local WorkBuddy, Trae and Qoder sign-ins and provider and model names for the composer credit readout. Chat content and the selected vendor's account and device identifiers (account UID, machine ID, device ID) are sent to that vendor. WorkBuddy desktop sign-ins found during scans and sign-ins added in the panel are archived in plugin data. Saved Trae and Qoder accounts are stored and renewed in source-signins/. The archives contain usable access and refresh tokens and rely on OS file permissions. On Windows, uninstall registry entries may be read to locate WorkBuddy. On macOS, Qoder's login Keychain may prompt for access; decryption keys remain in memory. Tokens are sent only to: copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai, api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai (renewal also uses the credential's HTTPS trae.cn / trae.com.cn / trae.ai domain or subdomain), gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh. All upstream requests, including live SSE, use Node fetch in the plugin utility process and bypass PI-Desktop net.fetch permission, domain allowlist, egress audit and configured network proxy. Local processes can call the 127.0.0.1 gateways and consume account credits.",
+  "safetyNotes": "Reads local WorkBuddy, Trae and Qoder sign-ins and provider and model names for the composer credit readout. Doubao Work opens an isolated browser window to the official sign-in page. Users can choose a method currently offered there, such as phone verification or QR sign-in. The plugin reads session data from that temporary browser, verifies the account and encrypts the session with AES-256-GCM in the plugin data directory. Official sign-in uses accounts.doubao.com and www.doubao.com. Model, chat, credit and check-in requests send that session to www.doubao.com. Image bytes are uploaded with Doubao temporary credentials to hosts under byteimg.com, bytedance.com, bytedancevod.com, bytecdn.cn, volces.com or doubao.com. Sign-in and check-in use a compatible Chromium browser, with DOUBAO_BROWSER_PATH available for an explicit browser path. Conversation content and the selected vendor account and device identifiers are sent to that vendor. Doubao task requests also send the computer’s hostname and the absolute path of a temporary workspace to www.doubao.com. The path may contain the system username. When tools are enabled, tool names, descriptions, parameter JSON Schemas and annotations such as defaults, examples and comments are sent to www.doubao.com with the prompt. WorkBuddy desktop sign-ins found during scans and sign-ins added in the panel are archived in plugin data. Saved Trae and Qoder accounts are stored and renewed in source-signins/. These archives contain usable access and refresh tokens and rely on OS file permissions. Trae refresh tokens are sent to the validated HTTPS credential host under trae.cn, trae.com.cn or trae.ai. On Windows, uninstall registry entries may be read to locate WorkBuddy. On macOS, the local WorkBuddy binary may run without signature verification to read its decryption key. Reading Qoder login Keychain may prompt for access; decryption keys remain in memory. WorkBuddy, Trae and Qoder tokens are sent only to copilot.tencent.com / www.codebuddy.cn / www.codebuddy.ai / www.workbuddy.ai, api.trae.cn / solo.trae.cn / trae-api-cn.mchost.guru / coresg-normal.trae.ai / growsg-normal.trae.ai, and gateway.qoder.com.cn / openapi.qoder.com.cn / api3.qoder.sh / openapi.qoder.sh. Non-Doubao upstream requests, including live SSE, use Node fetch in the plugin utility process and bypass PI-Desktop net.fetch permission, domain allowlist, egress audit and configured network proxy. Doubao Work requests use Node fetch with the saved browser session. An explicit 710022004 stops generation. For this error, the plugin may retry account verification, model catalog, credit and check-in status queries, image upload preparation, and local task acknowledgments, result uploads and completion notices once on the official site in a temporary headless browser. The browser profile is deleted after the request. Local processes can call the 127.0.0.1 gateways and consume account credits.",
   "ui": {
     "panel": "renderer/index.html",
     "title": {
@@ -69,6 +69,8 @@
           "workbuddy",
           "trae",
           "qoder",
+          "doubao",
+          "豆包工作",
           "账号池",
           "积分",
           "签到",
@@ -102,6 +104,13 @@
         "key": "sourceQoder",
         "type": "boolean",
         "title": "启用 Qoder 来源",
+        "default": true,
+        "scope": "plugin"
+      },
+      {
+        "key": "sourceDoubao",
+        "type": "boolean",
+        "title": "启用豆包工作来源",
         "default": true,
         "scope": "plugin"
       },
@@ -144,7 +153,7 @@
         "key": "showComposerPoints",
         "type": "boolean",
         "title": "在输入框工具栏显示账号积分",
-        "default": false,
+        "default": true,
         "scope": "plugin"
       }
     ],
@@ -156,5 +165,5 @@
     ],
     "providers": []
   },
-  "changelog": "修正 WorkBuddy 云服务资源点误计为对话积分的问题，更新 PI-Desktop 兼容性说明。"
+  "changelog": "新增豆包工作账号来源，支持对话模型、输入框积分和账号切换。改进工具调用、流中断提示和上下文恢复。"
 }

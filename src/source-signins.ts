@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { replaceFile, withFileLock } from './file-lock'
 import type { QoderCredential } from './qoder-credentials'
 import { parseQoderAuthSession } from './qoder-credentials'
@@ -23,6 +24,12 @@ type StoredCredential = SourceCredential & { explicit?: boolean }
 const REFRESH_MARGIN_MS = 5 * 60_000
 const REFRESH_RETRY_MS = 5 * 60_000
 
+function renewalDue(item: SourceCredential): boolean {
+  const now = Date.now()
+  return !!item.refreshToken && item.expiresAtMs > 0 && item.expiresAtMs <= now + REFRESH_MARGIN_MS
+    && (!item.refreshExpiresAtMs || item.refreshExpiresAtMs > now)
+}
+
 export function sourceSignInRegion(credential: SourceCredential): string {
   return 'token' in credential ? credential.region : traeRegionOfCredential(credential)
 }
@@ -31,10 +38,6 @@ export function sourceSignInId(credential: SourceCredential): string {
   return 'token' in credential
     ? sourceAccountId(credential.region, credential.userID)
     : sourceAccountId(traeRegionOfCredential(credential), traeAccountKey(credential))
-}
-
-function accessToken(credential: SourceCredential): string {
-  return 'token' in credential ? credential.token : credential.accessToken
 }
 
 /** Accept native session JSON and the normalized credential format used by this store. */
@@ -157,7 +160,7 @@ export class SourceSignInStore {
   }
 
   private async store(source: ManagedSource, credentials: SourceCredential[], explicit: boolean): Promise<SourceSignInSaveResult> {
-    // Discovery can identify a legacy desktop session by name; saved copies require a stable user ID.
+    // Saving a legacy desktop session requires a stable user ID.
     const valid = credentials.filter(item => ('token' in item ? item.userID : item.userId).trim() !== '')
     const skipped = credentials.length - valid.length
     if (explicit && skipped > 0) throw new Error('Saved accounts require a user ID')
@@ -188,10 +191,6 @@ export class SourceSignInStore {
   private async renew(source: ManagedSource, credential: SourceCredential, signal?: AbortSignal): Promise<void> {
     const id = sourceSignInId(credential)
     const key = `${source}:${id}`
-    const due = (item: SourceCredential) => !!item.refreshToken && item.expiresAtMs > 0
-      && item.expiresAtMs <= Date.now() + REFRESH_MARGIN_MS
-      && (!item.refreshExpiresAtMs || item.refreshExpiresAtMs > Date.now())
-    if (!due(credential)) return
     const failure = this.refreshFailure(source, credential)
     if (failure && Date.now() - failure.at < REFRESH_RETRY_MS) return
     const ongoing = this.refreshing.get(key)
@@ -200,7 +199,7 @@ export class SourceSignInStore {
     const attempt = withFileLock(join(this.directory, `${source}-${id}.refresh.lock`), async () => {
       signal?.throwIfAborted()
       const current = (await this.read(source)).find(item => sourceSignInId(item) === id)
-      if (!current || !due(current)) return
+      if (!current || !renewalDue(current)) return
       attempted = current
       const renewed = 'token' in current
         ? await refreshQoderSignIn(current, this.fetchImpl, signal)
@@ -208,8 +207,9 @@ export class SourceSignInStore {
       if (sourceSignInId(renewed) !== id) throw new Error('Account authorization returned a different identity')
       await this.update(source, entries => {
         signal?.throwIfAborted()
-        return entries.map(item => sourceSignInId(item) === id && accessToken(item) === accessToken(current)
-          && item.refreshToken === current.refreshToken ? { ...renewed, explicit: true } : item)
+        if (renewed.expiresAtMs <= Date.now()) throw new Error('Renewal result has already expired')
+        // A later import may correct the device, host or expiry while keeping both tokens.
+        return entries.map(item => isDeepStrictEqual(item, current) ? { ...renewed, explicit: true } : item)
       })
       this.failures.delete(key)
     }).catch(() => {
@@ -223,18 +223,17 @@ export class SourceSignInStore {
 
   private refreshFailure(source: ManagedSource, credential: SourceCredential) {
     const failure = this.failures.get(`${source}:${sourceSignInId(credential)}`)
-    return failure && accessToken(failure.credential) === accessToken(credential)
-      && failure.credential.refreshToken === credential.refreshToken ? failure : undefined
+    return failure && isDeepStrictEqual(failure.credential, credential) ? failure : undefined
   }
 
   private preferSaved(source: ManagedSource, saved: StoredCredential, desktop: SourceCredential): boolean {
     const now = Date.now()
-    if (saved.expiresAtMs === 0 && desktop.expiresAtMs > now) return false
     const expired = (item: SourceCredential) => item.expiresAtMs > 0 && item.expiresAtMs <= now
     const renewable = !!saved.refreshToken && !this.refreshFailure(source, saved)
       && (!saved.refreshExpiresAtMs || saved.refreshExpiresAtMs > now)
       && (!('token' in saved) || !!saved.machineID)
     if (saved.explicit && (!expired(saved) || renewable)) return true
+    if (saved.expiresAtMs === 0 && desktop.expiresAtMs > now) return false
     if (expired(saved) !== expired(desktop)) return expired(desktop)
     return saved.expiresAtMs >= desktop.expiresAtMs
       || (!!saved.refreshToken && !desktop.refreshToken && !expired(saved))
@@ -242,7 +241,8 @@ export class SourceSignInStore {
 
   async discover(source: ManagedSource, desktop: SourceCredential[], regions: string[], signal?: AbortSignal): Promise<SourceSignIn[]> {
     signal?.throwIfAborted()
-    let saved = (await this.read(source)).filter(item => regions.includes(sourceSignInRegion(item)))
+    const readRegion = async () => (await this.read(source)).filter(item => regions.includes(sourceSignInRegion(item)))
+    let saved = await readRegion()
     const localById = new Map(desktop.map(item => [sourceSignInId(item), item]))
     const updatedDesktop = (item: SourceCredential) => {
       const local = localById.get(sourceSignInId(item))
@@ -253,17 +253,20 @@ export class SourceSignInStore {
         signal?.throwIfAborted()
         return entries.map(item => updatedDesktop(item))
       })
-      saved = (await this.read(source)).filter(item => regions.includes(sourceSignInRegion(item)))
+      saved = await readRegion()
     }
-    await Promise.all(saved.map(item => this.renew(source, item, signal)))
+    const due = saved.filter(renewalDue)
+    if (due.length) {
+      await Promise.all(due.map(item => this.renew(source, item, signal)))
+      // A concurrent deletion or re-login takes precedence over an in-flight renewal.
+      saved = await readRegion()
+    }
     signal?.throwIfAborted()
-    // Re-read after renew: a concurrent deletion or re-login must win over an in-flight result.
-    const stored = (await this.read(source)).filter(item => regions.includes(sourceSignInRegion(item)))
     const merged = new Map<string, SourceSignIn>()
     for (const item of desktop) {
       if (regions.includes(sourceSignInRegion(item))) merged.set(sourceSignInId(item), { ...item, local: true })
     }
-    for (const item of stored) {
+    for (const item of saved) {
       const id = sourceSignInId(item)
       const local = merged.get(id)
       const preferSaved = !local || this.preferSaved(source, item, local)

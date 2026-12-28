@@ -29,11 +29,13 @@ const path = require("node:path");
 const fs = require("node:fs");
 const net = require("node:net");
 const { Buffer } = require("node:buffer");
+const { randomUUID } = require("node:crypto");
 const { AsyncLocalStorage } = require("node:async_hooks");
 
 const { WorkBuddyAccountPool, candidateAuthDirs, ownSignInDir, writeOwnSignIn } = require("./lib/accounts");
 const { atRestKeyFailure } = require("./lib/at-rest");
 const {
+  MAX_MODEL_ID_LENGTH,
   WorkBuddyCatalog,
   applyOverride,
   catalogFromUpstream,
@@ -57,10 +59,14 @@ const { TraeSoloUpstreamClient, TRAE_CHECKIN_DEVICE_CLAIMED, traeVariantFor } = 
 const { discoverQoderCredentials, resetQoderCredentialCache } = require("./lib/qoder-credentials");
 const { createQoderGateway } = require("./lib/qoder-gateway");
 const { QoderUpstreamClient } = require("./lib/qoder-client");
+const { createDoubaoWorkGateway, DEFAULT_DOUBAO_OUTPUT_BUDGET, DOUBAO_THINKING_LEVELS } = require("./lib/doubao-work");
+const { DoubaoBrowserLogin, doubaoCheckinSupported, readDoubaoAccounts, saveDoubaoAccounts } = require("./lib/doubao-login");
+const { readDoubaoWorkCheckin, claimDoubaoWorkCheckin } = require("./lib/doubao-checkin");
+const { DoubaoConversationStore } = require("./lib/doubao-conversations");
 const { safeMessage, redactSecrets, liftUpstreamMessage } = require("./lib/loopback");
 const { startDeviceLogin, pollDeviceLogin } = require("./lib/login");
 const { startQoderLogin, pollQoderLogin } = require("./lib/source-login");
-const { SourceSignInStore, parseSourceSignIns, sourceSignInRegion } = require("./lib/source-signins");
+const { SourceSignInStore, parseSourceSignIns, sourceSignInId, sourceSignInRegion } = require("./lib/source-signins");
 const { createSourcePool, sourceAccountId, uniqueSourceLabels } = require("./lib/source-pool");
 
 /** The ids this plugin used before it was renamed, newest first; only the migration reads them. */
@@ -90,6 +96,7 @@ const SOURCE_SETTING_KEYS = {
   workbuddy: "sourceWorkbuddy",
   trae: "sourceTrae",
   qoder: "sourceQoder",
+  doubao: "sourceDoubao",
 };
 /**
  * The settings key behind one source name, or undefined for anything else.
@@ -185,11 +192,28 @@ const QODER_PROVIDER_NAME_BY_REGION = {
 };
 /** Fixed ports, clear of 41811/41812, 41821/41822 and the two pairs above. */
 const QODER_PORTS = { cn: 41871, global: 41881 };
+const DOUBAO_WORK_PROVIDER_ID = "wtqpool-doubao-work";
+const DOUBAO_WORK_PROVIDER_NAME = "Doubao Work";
+const DOUBAO_WORK_PORT = 41891;
+const DOUBAO_WORK_SOURCE = "doubao-work";
+const DOUBAO_WORK_REGION = "work";
+const DOUBAO_WORK_KEY = sourceKey("doubao", DOUBAO_WORK_REGION);
+const DOUBAO_WORK_START_HINT = "Check Doubao Work storage and port " + DOUBAO_WORK_PORT;
+let doubaoWorkGateway;
+let doubaoWorkLogin;
+let doubaoWorkAccountState;
+let doubaoSelectionRequest = 0;
+let doubaoWorkAccountDirectory;
+const doubaoWorkCheckins = new Map();
+const doubaoQuotaRequests = new Map();
+const doubaoCatalogRequests = new WeakMap();
+const doubaoCatalogErrors = new WeakMap();
 /** Every provider id this plugin publishes, whatever the source. */
 const OWN_PROVIDER_IDS = new Set([
   ...Object.values(PROVIDER_ID_BY_REGION),
   ...Object.values(TRAE_PROVIDER_ID_BY_REGION),
   ...Object.values(QODER_PROVIDER_ID_BY_REGION),
+  DOUBAO_WORK_PROVIDER_ID,
 ]);
 /**
  * Whether a host provider id names one of this plugin's own rows.
@@ -228,22 +252,23 @@ async function discoverSourceCredentials(source, regions) {
   for (const region of active) sourceCredentialReads.set(sourceRegionKey(source, region), sequence);
   const found = source === "trae" ? await discoverTraeCredentials(undefined, active) : await discoverQoderCredentials(undefined, active);
   if (generation !== loadGeneration || signal.aborted) return { credentials: [], failures: [] };
-  const credentials = dataPath === "" ? found.credentials : await sourceSignInStore().discover(source, found.credentials, active, signal);
+  const credentials = dataPath === "" ? found.credentials : await sourceSignInStore().discover(
+    source, found.credentials, active, signal,
+  );
   if (generation !== loadGeneration || signal.aborted) return { credentials: [], failures: [] };
   const currentRegions = active.filter(region => sourceCredentialReads.get(sourceRegionKey(source, region)) === sequence);
-  const activeCredentials = credentials.filter(credential => active.includes(
-    source === "trae" ? traeRegionOfCredential(credential) : credential.region,
-  ));
-  const currentCredentials = activeCredentials.filter(credential => currentRegions.includes(
-    source === "trae" ? traeRegionOfCredential(credential) : credential.region,
-  ));
+  const activeCredentials = [];
   const live = new Set();
-  for (const credential of currentCredentials) {
-    const region = source === "trae" ? traeRegionOfCredential(credential) : credential.region;
-    const id = source === "trae" ? traeAccountId(credential) : qoderAccountId(credential);
+  for (const credential of credentials) {
+    const region = sourceSignInRegion(credential);
+    if (!active.includes(region)) continue;
+    activeCredentials.push(credential);
+    // Only the latest read of a region may replace its token snapshot.
+    if (!currentRegions.includes(region)) continue;
+    const id = sourceSignInId(credential);
     const key = accountStateKey(source, region, id);
     live.add(key);
-    const token = credential.token ?? credential.accessToken;
+    const token = "token" in credential ? credential.token : credential.accessToken;
     if (sourceCredentialTokens.has(key) && sourceCredentialTokens.get(key) !== token) {
       clearSourceAuthenticationFailure(source, region, id);
     }
@@ -255,7 +280,7 @@ async function discoverSourceCredentials(source, regions) {
   return {
     credentials: activeCredentials,
     failures: found.failures.filter(failure => active.includes(
-      source === "trae" ? traeRegionOfCredential(failure) : failure.region,
+      "edition" in failure ? traeRegionOfCredential(failure) : failure.region,
     )),
   };
 }
@@ -279,8 +304,6 @@ const MAX_MODELS = 64;
 /** Ids one gateway's stored selection may name, well past the published cap. */
 const MAX_STORED_MODEL_IDS = 512;
 const MAX_TOKEN_BUDGET = 0xffffffff;
-/** Longest model id the declaration can publish; anything past it is unroutable. */
-const MAX_MODEL_ID_LENGTH = 256;
 /**
  * Highest credit floor the panel may store: the reserve is compared against a
  * real balance, so a floor past any balance parks the account for good.
@@ -580,8 +603,11 @@ function dropGrowthRead() {
  * this one is still closing, and the load path must not inherit its holds.
  */
 function resetSourceActivationState() {
-  sourceCredentialTokens.clear();
-  sourceCredentialReads.clear();
+  sourceSignIns = null;
+  traeAccountRows = [];
+  qoderAccountRows = [];
+  traeLabelOverrides.clear();
+  qoderProfileLabels.clear();
   sourceFailureHold.clear();
   sourceCreditExpiry.clear();
   sourceRotation.clear();
@@ -637,15 +663,6 @@ const TRAE_ACCOUNT_JITTER_MS = 2000;
 const GROWTH_AFTER_CHECKIN_MS = 1500;
 /** Between one domestic account and the next inside the growth pass. */
 const GROWTH_ACCOUNT_DELAY_MS = 400;
-/**
- * Pause after lighting the streak before reading it back.
- *
- * The upstream scores the reported chat against the account's streak in its own
- * time: a read issued in the same tick still answers the previous day's
- * counter, so the tier state read right after the report is stale by one day
- * and the pass reports nothing redeemed on the day the tier actually opened.
- */
-const STREAK_REPORT_READ_GAP_MS = 1200;
 
 function log(level, message) {
   try {
@@ -756,17 +773,20 @@ async function adoptHostSettings() {
 function replaceSettings(next) {
   const before = settings;
   settings = next;
+  if (!sourceEnabled("doubao")) cancelDoubaoWorkCheckins();
   if (["enabled", ...Object.values(SOURCE_SETTING_KEYS)].some(key => (before[key] !== false) !== (next[key] !== false))
     || JSON.stringify(before.disabledRegions ?? []) !== JSON.stringify(next.disabledRegions ?? [])) {
     resetDiscoveryCaches();
   }
 }
 
+function requireSettingsForEdit() {
+  if (settings === unreadSettings) throw panelError("waiting for the host settings", "SETTINGS_UNAVAILABLE");
+}
+
 /**
- * Persist a partial settings patch.
- *
- * Returns false instead of throwing so a request path can never be broken by a
- * rejected write, but the caller still learns that nothing was stored.
+ * Persist a partial settings patch once the first document is available.
+ * A rejected write returns false so the caller can report the failure.
  *
  * Every write goes through `enqueueWrite`, because a dictionary-shaped setting
  * is read as a whole, edited and written back as a whole. Two of those in
@@ -774,14 +794,14 @@ function replaceSettings(next) {
  * read, and the panel answered success for a change that was gone.
  */
 async function saveSettings(patch) {
+  requireSettingsForEdit();
   const generation = loadGeneration;
   return enqueueWrite(async () => {
     if (generation !== loadGeneration) return false;
     try {
       await pi.plugin.setSettings(patch);
       if (generation !== loadGeneration) return false;
-      // A partial write cannot establish what the other source switches allow.
-      if (settings !== unreadSettings) replaceSettings({ ...settings, ...patch });
+      replaceSettings({ ...settings, ...patch });
       settingsRevision += 1;
       return true;
     } catch (error) {
@@ -809,20 +829,15 @@ function enqueueWrite(work) {
   return run;
 }
 
-/**
- * Read, edit and write one settings key as a single serialised step.
- *
- * A dictionary-shaped setting is written back whole, so the read has to happen
- * inside the queue rather than before it: two channels that both read the old
- * document and then both wrote had the second overwrite the first, and the
- * panel answered success for a change that was already gone. Re-reading before
- * the edit also picks up whatever the host's own settings UI stored while this
- * one was waiting.
- *
- * `mutate` receives the value in force and answers the next one; answering
- * `undefined` means "no change", which skips the write entirely.
- */
-async function mutateSettings(key, mutate) {
+function mutateSettings(key, mutate) {
+  return mutateSettingsPatch(() => {
+    const next = mutate(settings[key]);
+    return next === undefined ? undefined : { [key]: next };
+  });
+}
+
+/** Read the latest settings and commit related keys together inside the write queue. */
+function mutateSettingsPatch(mutate) {
   const generation = loadGeneration;
   return enqueueWrite(async () => {
     if (generation !== loadGeneration) return false;
@@ -835,14 +850,12 @@ async function mutateSettings(key, mutate) {
       if (generation !== loadGeneration) return false;
     }
     if (!adopted) return false;
-    const current = settings[key];
-    const next = await mutate(current);
-    if (generation !== loadGeneration) return false;
-    if (next === undefined) return true;
+    const patch = mutate();
+    if (patch === undefined) return true;
     try {
-      await pi.plugin.setSettings({ [key]: next });
+      await pi.plugin.setSettings(patch);
       if (generation !== loadGeneration) return false;
-      replaceSettings({ ...settings, [key]: next });
+      replaceSettings({ ...settings, ...patch });
       settingsRevision += 1;
       return true;
     } catch (error) {
@@ -900,6 +913,8 @@ async function applySettingsEverywhere(toggled) {
     await reconcileTraeGateways();
     if (!stillLoaded(generation)) return false;
     await reconcileQoderGateways();
+    if (!stillLoaded(generation)) return false;
+    await reconcileDoubaoWorkGateway();
     if (!stillLoaded(generation)) return false;
   }
   if (generation !== loadGeneration) return false;
@@ -1066,6 +1081,12 @@ function sourceRegionKey(source, region) {
 
 /** The account the user picked for one source region; "" means automatic. */
 function preferredSourceAccount(source, region) {
+  if (source === DOUBAO_WORK_SOURCE) {
+    // In automatic mode activeAccountId only anchors the model editor, not a
+    // picked account that would pin priority distribution.
+    return sourceDistribution(source) === "priority" && doubaoWorkAccountState?.automatic !== true
+      ? doubaoWorkAccountState?.activeAccountId || "" : "";
+  }
   const value = settings.preferredSourceAccounts?.[sourceRegionKey(source, region)];
   const rows = source === "trae" ? traeAccountRows : qoderAccountRows;
   if (typeof value === "string") {
@@ -1100,6 +1121,34 @@ function sourceAccountMayBePreferred(source, region, id) {
     && !sourceCredentialExpired({ expiresAtMs: row.expiresAt }, now));
 }
 
+function preferredAccountPatch(current, region, accountId) {
+  const next = {};
+  for (const key of REGIONS) {
+    const value = current && typeof current === "object" && !Array.isArray(current) ? current[key] : undefined;
+    if (typeof value === "string" && value !== "") next[key] = value;
+  }
+  if (accountId === "") delete next[region];
+  else next[region] = accountId;
+  return next;
+}
+
+function savePreferredAccount(region, accountId) {
+  return mutateSettings("preferredAccountIds", (current) => preferredAccountPatch(current, region, accountId));
+}
+
+function savePreferredSourceAccount(source, region, accountId) {
+  return mutateSettings("preferredSourceAccounts", (current) => {
+    if (!sourceAccountMayBePreferred(source, region, accountId)) {
+      throw panelError("that account is no longer available for this source", "INVALID");
+    }
+    const next = { ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}) };
+    const key = sourceRegionKey(source, region);
+    if (accountId === "") delete next[key];
+    else next[key] = { id: accountId };
+    return next;
+  });
+}
+
 function sourceAccountStates() {
   const value = settings.sourceAccountStates;
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -1112,6 +1161,16 @@ function sourceAccountState(source, region, id) {
 
 function sourceAccountEnabled(source, region, id) {
   return sourceAccountState(source, region, id) === "";
+}
+
+/**
+ * Whether a discovered account may be probed or counted as usable: switched on
+ * in the panel and holding a sign-in that has not expired. The connection check
+ * and the panel's balance probes share this one answer, so a source cannot be
+ * reported healthy while every account is parked.
+ */
+function sourceAccountProbeable(source, region, id, credential, now) {
+  return sourceAccountEnabled(source, region, id) && !sourceCredentialExpired(credential, now);
 }
 
 function sourceAccountsInPool(source, region, credentials, idOf) {
@@ -1176,7 +1235,7 @@ const {
   accountStateKey,
   noteSourceFailure,
   clearSourceAuthenticationFailure,
-  orderSourceCredentials,
+  orderSourceCredentials: orderPoolCredentials,
 } = createSourcePool({ cooldownMs, preferredSourceAccount, sourceDistribution, sourceRegionKey });
 
 function noteSourceExpiry(source, region, id, packages) {
@@ -1184,6 +1243,28 @@ function noteSourceExpiry(source, region, id, packages) {
   const key = accountStateKey(source, region, id);
   if (at === undefined) sourceCreditExpiry.delete(key);
   else sourceCreditExpiry.set(key, at);
+}
+
+// Preview and dispatch can cross a pack deadline between balance reads.
+function orderSourceCredentials(source, region, credentials, idOf, rotate) {
+  if ((source === "trae" || source === "qoder") && sourceDistribution(source) === "expiry") {
+    const rows = source === "trae" ? traeAccountRows : qoderAccountRows;
+    for (const row of rows) {
+      if (row.region === region) noteSourceExpiry(source, region, row.id, row.usage?.credits?.packages);
+    }
+  }
+  return orderPoolCredentials(source, region, credentials, idOf, rotate);
+}
+
+async function sourceGatewayCredentials(source, region, purpose) {
+  const { credentials } = await discoverSourceCredentials(source, [region]);
+  const idOf = source === "trae" ? traeAccountId : qoderAccountId;
+  const enabled = sourceAccountsInPool(source, region, credentials, idOf);
+  // Keep an expired preference as the starting position, just like the preview.
+  const ordered = orderSourceCredentials(source, region, enabled, idOf, purpose === "chat");
+  const now = Date.now();
+  const live = ordered.filter((credential) => !sourceCredentialExpired(credential, now));
+  return source === "qoder" ? live.map(qoderClientCredential) : live;
 }
 
 /** Account ids switched off on the panel; the pool never picks them. */
@@ -1234,60 +1315,73 @@ function selectionFor(region) {
 /** The stored selection for one raw gateway key, absent means "everything on". */
 function gatewaySelectionFor(key) {
   const all = settings.modelSelection && typeof settings.modelSelection === "object" ? settings.modelSelection : {};
-  return normalizeSelection(all[key]);
+  const account = key.startsWith("doubao-work:")
+    ? doubaoWorkAccountState?.accounts.find((row) => key === "doubao-work:" + row.id) : undefined;
+  const saved = account ? account.selection ?? (account.id.startsWith("legacy-") ? all["doubao-work"] : undefined) : all[key];
+  return normalizeSelection(saved);
+}
+
+const SELECTION_REVISIONS_KEY = "__revisions";
+
+/** The per-gateway revision map kept beside the selections in the same setting. */
+function selectionRevisions(current) {
+  const raw = current && typeof current === "object" && !Array.isArray(current) ? current[SELECTION_REVISIONS_KEY] : undefined;
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, revision] of Object.entries(raw)) {
+    if (key !== "" && Number.isSafeInteger(revision) && revision >= 0) out[key] = revision;
+  }
+  return out;
+}
+
+/** The revision of one gateway's stored selection, or 0 before revisions existed. */
+function selectionRevisionFor(key) {
+  const raw = settings.modelSelection && typeof settings.modelSelection === "object" ? settings.modelSelection : {};
+  const revision = selectionRevisions(raw)[key];
+  return revision === undefined ? 0 : revision;
 }
 
 /**
- * The ids one gateway's stored selection keeps; null means publish everything.
- * A selection naming no live model is treated as unset, mirroring
- * savedSelectionMatches, so a renamed catalog never empties the group.
+ * The panel's snapshot revision, or undefined for an older panel that sends none.
+ * Anything else is malformed and refused rather than treated as an absent one.
  */
-function gatewayEnabledIds(key, catalogIds) {
-  const enabled = gatewaySelectionFor(key).enabledModelIds;
-  if (!Array.isArray(enabled)) return null;
-  if (enabled.length === 0) return new Set();
-  const known = new Set(catalogIds);
-  const kept = enabled.filter((id) => known.has(id));
-  return kept.length > 0 ? new Set(kept) : null;
+function parseSelectionRevision(value) {
+  if (value === undefined || value === null) return undefined;
+  return Number.isSafeInteger(value) && value >= 0 ? value : -1;
 }
 
 /**
- * The selection as the gateway really publishes it, for the panel to render.
- *
- * The declaration normalizes a stored selection whose every id has been renamed
- * away back to "everything on", and the panel has to show that same answer. It
- * used to read the raw stored value, so a catalog rename showed every model
- * unticked while the gateway published all of them, with no way back: ticking
- * them produced the same normalized selection again.
+ * The revision of one Doubao account's selection, or 0 for an older account.
+ * An account written before revisions existed starts at the first save.
  */
-function publishedSelectionFor(key, catalogIds) {
-  const stored = gatewaySelectionFor(key);
-  const enabled = gatewayEnabledIds(key, catalogIds);
-  if (enabled !== null) return { ...stored, enabledModelIds: [...enabled] };
-  // Null means "publish everything", which the panel reads as an absent list.
-  const { enabledModelIds, ...rest } = stored;
-  return rest;
-}
-
-/** Stored per-model overrides for one gateway key ("trae:cn", ...), by model id. */
-function gatewayOverrides(key) {
-  const overrides = gatewaySelectionFor(key).overrides;
-  return overrides !== null && typeof overrides === "object" ? overrides : {};
+function doubaoSelectionRevision(account) {
+  const value = account?.selectionRevision;
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
 /**
- * One Trae/Qoder model as the panel edits it: the value in force, the value the
+ * A retired selection enables the full directory on desktop sources. Doubao
+ * waits for a selected model to return. An explicit empty list stays empty.
+ */
+function effectiveEnabledIds(enabled, roster, staleEnablesAll) {
+  if (enabled === undefined) return undefined;
+  const kept = new Set(enabled.filter((id) => roster.has(id)));
+  return staleEnablesAll && enabled.length && !kept.size ? undefined : kept;
+}
+
+/**
+ * One source model as the panel edits it: the value in force, the value the
  * gateway reported, and whether the user changed it. The manifest declaration
  * and the status document both read this, so what the editor shows is what gets
  * published.
  */
-function sourceModelView(key, model, native) {
-  const id = String(model.id || "").trim();
-  const override = gatewayOverrides(key)[id] ?? {};
+function sourceModelView({ id, nativeName }, native, override = {}) {
   const editedLevels = Array.isArray(override.thinkingLevels)
-    ? HOST_THINKING_LEVELS.filter((level) => override.thinkingLevels.includes(level))
+    ? native.thinkingLevels.filter((level) => override.thinkingLevels.includes(level))
     : [];
-  const nativeName = typeof model.name === "string" && model.name !== "" ? model.name : id;
+  const levels = editedLevels.length ? editedLevels : native.thinkingLevels;
+  const defaultThinkingLevel = [override.defaultThinkingLevel, native.defaultThinkingLevel]
+    .find((level) => levels.includes(level)) ?? (override.defaultThinkingLevel || editedLevels.length ? levels[0] : undefined);
   const alias = typeof override.alias === "string" && override.alias.trim() !== "" ? override.alias.trim() : undefined;
   // The highest window the model accepts: its Max tier when the directory states
   // one, otherwise the default the row was built at. A stored override may reach
@@ -1308,8 +1402,6 @@ function sourceModelView(key, model, native) {
   // so `native` is what the gateway really accepts, and a larger declared window
   // would size the host's budget past what the gateway can take.
   //
-  // The output budget belongs to the function that serves the window in force:
-  // above the model's default the Max function states its own, smaller one.
   const declaredWindow = Math.min(
     positiveInteger(
       Number.isFinite(override.contextWindow) ? override.contextWindow : native.contextWindow,
@@ -1317,12 +1409,11 @@ function sourceModelView(key, model, native) {
     ),
     nativeCeiling,
   );
-  const outputCeiling = positiveInteger(
-    declaredWindow > positiveInteger(native.contextWindow, CONSERVATIVE_CONTEXT_WINDOW)
-      ? native.maxTokensAtCeiling
-      : native.maxTokens,
-    positiveInteger(native.maxTokens, DEFAULT_MAX_TOKENS),
-  );
+  const defaultOutput = positiveInteger(native.maxTokens, DEFAULT_MAX_TOKENS);
+  const outputCeiling = native.outputBudgetCeiling
+    ?? native.outputTiers?.find((tier) => declaredWindow <= tier.contextWindow)?.maxTokens
+    ?? defaultOutput;
+  const requestedOutput = override.maxOutputTokens ?? (native.outputBudgetCeiling ? defaultOutput : outputCeiling);
   return {
     id,
     name: alias ?? nativeName,
@@ -1330,20 +1421,13 @@ function sourceModelView(key, model, native) {
     nativeName,
     contextWindow: declaredWindow,
     maxOutputTokens: Math.min(
-      positiveInteger(
-        Number.isFinite(override.maxOutputTokens) ? override.maxOutputTokens : outputCeiling,
-        DEFAULT_MAX_TOKENS,
-      ),
+      positiveInteger(requestedOutput, defaultOutput),
       outputCeiling,
     ),
     nativeContextWindow: native.contextWindow,
-    // The output ceiling of the DEFAULT tier, which is what the editor compares a
-    // draft window against. Naming the window-dependent figure here made the field
-    // report the Max tier's smaller budget while the draft was back on the default
-    // window, and the panel then refused a value the gateway accepts.
-    nativeMaxOutputTokens: positiveInteger(native.maxTokens, DEFAULT_MAX_TOKENS),
-    // And the one that applies once the draft reaches above the default window.
-    ...native.maxTokensAtCeiling === undefined ? {} : { maxOutputAtCeiling: positiveInteger(native.maxTokensAtCeiling, outputCeiling) },
+    nativeMaxOutputTokens: defaultOutput,
+    ...native.outputTiers ? { outputTiers: native.outputTiers } : {},
+    ...native.outputBudgetCeiling ? { outputBudgetCeiling: outputCeiling } : {},
     // The model's real ceiling, which for a Max-capable model is above the
     // default tier. The editor sizes its field to this so the user can pick the
     // Max window; the declared value stays whatever is in force above.
@@ -1360,7 +1444,7 @@ function sourceModelView(key, model, native) {
       ? { nativeThinkingLevels: [...native.thinkingLevels] }
       : {},
     ...editedLevels.length > 0 ? { thinkingLevels: editedLevels } : {},
-    defaultThinkingLevel: override.defaultThinkingLevel ?? native.defaultThinkingLevel,
+    defaultThinkingLevel,
     // The upstream cost, read-only: it is the gateway's price, not a setting, so
     // there is no override and no `nativeMultiplier` beside it. WorkBuddy models
     // carry the same field, which is what the panel's cost chip reads.
@@ -1370,26 +1454,24 @@ function sourceModelView(key, model, native) {
   };
 }
 /** One gateway's models in that shape; `nativeOf` reports what the gateway itself said. */
-function sourceRosterFor(key, models, nativeOf) {
-  // The roster is the same list the declaration is published from, so it is
-  // filtered on the same term: an entry with no id cannot be published, saved or
-  // matched to a model, and a roster row that leads nowhere only reads as junk.
-  const source = key.split(":")[0];
-  return models
-    .filter((model) => String(model.id || "").trim() !== "")
-    .map((model) => sourceModelView(key, model, nativeOf(model)))
-    .filter((view) => isSelectableSourceModel(source, view));
-}
-/**
- * A source gateway's roster plus the selection that gateway really publishes.
- * One roster pass answers both, so the panel ticks exactly what the declaration
- * emits: a stored selection whose every id has been renamed away normalizes to
- * "publish everything" instead of every model showing unticked while the
- * gateway serves them all.
- */
 function sourcePublishedModels(key, models, nativeOf) {
-  const roster = sourceRosterFor(key, models, nativeOf);
-  return { roster, selection: publishedSelectionFor(key, roster.map((view) => view.id)) };
+  const source = key.split(":")[0];
+  const { enabledModelIds, ...selection } = gatewaySelectionFor(key);
+  const catalog = sourceModelRoster(source, models);
+  const enabled = effectiveEnabledIds(enabledModelIds, catalog, source !== "doubao-work");
+  if (enabled) selection.enabledModelIds = [...enabled];
+  const roster = Array.from(catalog.values(), (row) => {
+    const native = nativeOf(row.model);
+    const override = selection.overrides?.[row.id];
+    if (source !== "doubao-work" || !override) return sourceModelView(row, native, override);
+    // The editor compares drafts with saved choices even when the live menu shrinks.
+    const { thinkingLevels, defaultThinkingLevel } = override;
+    normalizeDoubaoOverride(override, native);
+    const view = sourceModelView(row, native, override);
+    view.savedThinking = { thinkingLevels, defaultThinkingLevel };
+    return view;
+  });
+  return { roster, selection };
 }
 
 /**
@@ -1403,31 +1485,20 @@ function sourcePublishedModels(key, models, nativeOf) {
 const TRAE_INTERNAL_MODEL_ID_RE = /^(custom_model|search_agent|summary|fast_apply|title_generation|input_optimization|laziness_detection)(_|$)|_(subagent|agent)(_|$)|-(for-)?auto$/;
 
 /**
- * Whether one gateway model is something to offer in the picker.
- *
- * Trae's directory is the IDE's slot table rather than a model catalogue: beside
- * the models it lists the slots the IDE fills in for itself — the
- * `custom_model_*` placeholders it binds to a provider at runtime, the
- * `search_agent_*` and `*_subagent` helpers it drives, the `-auto` entries it
- * routes on its own, and housekeeping endpoints like `summary`. Offering those
- * fills the picker with rows that answer nothing.
- *
- * A model with no name to show is dropped on either source: Trae lists `sagitta`
- * and `aquila` as `—`, which is the whole of what the picker could say about them.
- *
- * Qoder's ids are exempt from the shape test. They are its real names — `qmodel`,
- * `gfmodel`, `kmodel_latest` — and an underscore test written for Trae would
- * delete every one of them.
+ * Validate against the full selectable roster. The host cap applies after selection.
  */
-function isSelectableSourceModel(source, view) {
-  // The placeholder test is about the catalog's own names. An alias is a label
-  // the user chose, so a punctuation-only one must not delete the model from the
-  // roster, the picker and the declaration; the name shown still has to exist.
-  const native = typeof view.nativeName === "string" ? view.nativeName.trim() : "";
-  const name = typeof view.name === "string" ? view.name.trim() : "";
-  if (name === "" || native === "" || !/[\p{L}\p{N}]/u.test(native)) return false;
-  if (source !== "trae") return true;
-  return !TRAE_INTERNAL_MODEL_ID_RE.test(view.id);
+function sourceModelRoster(source, models) {
+  const roster = new Map();
+  for (const model of models) {
+    const id = String(model.id || "").trim();
+    if (!id || id.length > MAX_MODEL_ID_LENGTH || roster.has(id)) continue;
+    if (source === "trae" && TRAE_INTERNAL_MODEL_ID_RE.test(id)) continue;
+    // Placeholder names come from the directory. A user's alias may be punctuation.
+    const nativeName = typeof model.name === "string" && model.name !== "" ? model.name : id;
+    if (!/[\p{L}\p{N}]/u.test(nativeName)) continue;
+    roster.set(id, { id, nativeName, model });
+  }
+  return roster;
 }
 
 /**
@@ -1450,6 +1521,7 @@ function normalizeSelection(value) {
     for (const [id, entry] of Object.entries(value.overrides)) {
       if (typeof id === "string" && id !== "" && entry && typeof entry === "object" && !Array.isArray(entry)) {
         overrides[id] = { ...entry };
+        if (typeof entry.alias !== "string") delete overrides[id].alias;
       }
     }
   }
@@ -1491,12 +1563,15 @@ function normalizeSelection(value) {
 function savedSelectionMatches(region, catalog) {
   const enabled = selectionFor(region).enabledModelIds;
   if (!Array.isArray(enabled) || enabled.length === 0 || !catalog) return true;
-  const known = new Set(catalog.current().map((model) => model.id));
-  return enabled.some((id) => known.has(id));
+  const selected = new Set(enabled);
+  return catalog.current().some((model) => selected.has(model.id));
 }
 
 function effectiveSelectionFor(region, catalog) {
-  return selectionJudgeable(catalog) && savedSelectionMatches(region, catalog) ? selectionFor(region) : {};
+  const stored = selectionFor(region);
+  if (selectionJudgeable(catalog) && savedSelectionMatches(region, catalog)) return stored;
+  // Both fallbacks show every model but keep its overrides for declarations and conflict checks.
+  return stored.overrides ? { overrides: stored.overrides } : {};
 }
 
 /**
@@ -1692,14 +1767,10 @@ function declarationModels(region) {
   const catalog = runtimes.get(region)?.catalog;
   if (!catalog) return [];
   const models = [];
-  const seen = new Set();
   for (const model of catalog.visible()) {
-    const id = String(model.id || "").trim();
-    if (id === "" || id.length > MAX_MODEL_ID_LENGTH || seen.has(id)) continue;
-    seen.add(id);
     const thinkingLevels = thinkingLevelsFor(model);
     const entry = {
-      id,
+      id: model.id,
       name: modelLabel(model),
       contextWindow: positiveInteger(model.contextWindow, CONSERVATIVE_CONTEXT_WINDOW),
       maxTokens: positiveInteger(model.maxOutputTokens, DEFAULT_MAX_TOKENS),
@@ -1823,6 +1894,7 @@ function refreshExternalModels() {
  * from the only two facts they share.
  */
 function modelTag(source, region) {
+  if (source === "doubao-work") return "Doubao Work";
   if (source === "trae") return region === "ai" ? "Trae Global" : "Trae CN";
   if (source === "qoder") return region === "global" ? "Qoder Global" : "Qoder CN";
   return region === "global" ? "Global" : "CN";
@@ -1895,6 +1967,7 @@ function disambiguateModelLabels(providers) {
     return counts;
   };
   const baseCounts = countOf(flat.map((row) => row.base));
+  const ids = new Map(flat.map((row) => [keyOf(providers[row.providerIndex].models[row.modelIndex].id), row]));
   // A colliding name from a pool that has a tag takes it. Every other row keeps
   // the name the vendor published: an id in the label is not a name, and the two
   // rows are already separated by provider and id inside the host. The alias
@@ -1905,7 +1978,12 @@ function disambiguateModelLabels(providers) {
     const models = out[row.providerIndex].models;
     const key = keyOf(row.base);
     const collides = baseCounts.get(key) > 1 || external.has(key);
-    const label = collides && row.tag !== "" ? row.base + " (" + row.tag + ")" : row.base;
+    const otherId = ids.get(key);
+    const idCollision = otherId !== undefined && otherId !== row;
+    const label = collides && row.tag !== ""
+      ? row.base + " (" + row.tag + ")"
+      : idCollision ? row.base + " #" + String(providers[row.providerIndex].models[row.modelIndex].id || "").trim()
+        : row.base;
     models[row.modelIndex] = { ...models[row.modelIndex], name: label, alias: label };
   }
   // One pool can publish two models under one name, and the pool tag cannot
@@ -2029,6 +2107,7 @@ const runtimeState = { write: { ok: false, changed: false, error: "the declarati
  * calls behind it, instead of blocking the first paint on 2 calls per account.
  */
 const probeCache = new Map();
+const accountProbeInflight = new Map();
 
 /**
  * Publish every gateway that is actually usable.
@@ -2041,38 +2120,49 @@ const probeCache = new Map();
  */
 function syncDeclaration() {
   if (settings === unreadSettings) return { ok: true, changed: false, skipped: "waiting for plugin settings" };
-  const publishable = activeRegions().filter((region) => {
-    const runtime = runtimes.get(region);
-    return runtime && runtime.signedIn && declarationModels(region).length > 0;
-  });
-  // Trae publishes on the same terms: only with the switch on, only once its
-  // directory has answered, and never with an empty model list.
-  const publishableTrae = activeTraeRegions().filter((region) =>
-    traeDeclarationModels(region).length > 0);
-  // Qoder publishes on the same terms: only with the switch on, only once its
-  // directory has answered, and never with an empty model list.
-  const publishableQoder = activeQoderRegions().filter((region) =>
-    qoderDeclarationModels(region).length > 0);
-  const anyActive = activeRegions().length > 0 || activeTraeRegions().length > 0 || activeQoderRegions().length > 0;
+  const regions = activeRegions();
+  const traeRegions = activeTraeRegions();
+  const qoderRegions = activeQoderRegions();
+  const doubaoEnabled = sourceEnabled("doubao");
+  const activeIds = new Set([
+    ...regions.map((region) => PROVIDER_ID_BY_REGION[region]),
+    ...traeRegions.map((region) => TRAE_PROVIDER_ID_BY_REGION[region]),
+    ...qoderRegions.map((region) => QODER_PROVIDER_ID_BY_REGION[region]),
+    ...(doubaoEnabled ? [DOUBAO_WORK_PROVIDER_ID] : []),
+  ]);
+  if (serviceStopped) {
+    const saved = manifestProviders();
+    const enabled = saved.filter((provider) => activeIds.has(provider.id));
+    if (enabled.length === saved.length) return { ok: true, changed: false, providerCount: enabled.length };
+    return writeDeclaration(enabled);
+  }
   // A deliberate switch-off must erase the declaration: leaving a provider row
   // for a source the user disabled would keep serving nothing from that row.
-  if (!anyActive) {
+  if (activeIds.size === 0) {
     const result = writeDeclaration([]);
     runtimeState.write = result.ok
       ? { ...result, skipped: "every source is switched off; the declaration is cleared" }
       : result;
     return runtimeState.write;
   }
-  const activeIds = new Set([
-    ...activeRegions().map((region) => PROVIDER_ID_BY_REGION[region]),
-    ...activeTraeRegions().map((region) => TRAE_PROVIDER_ID_BY_REGION[region]),
-    ...activeQoderRegions().map((region) => QODER_PROVIDER_ID_BY_REGION[region]),
-  ]);
-  const current = [
-    ...publishable.map(descriptorFor),
-    ...publishableTrae.map(descriptorForTrae),
-    ...publishableQoder.map(descriptorForQoder),
-  ];
+  const current = [];
+  const add = (provider) => {
+    if (provider.models.length > 0) current.push(provider);
+  };
+  // The host keeps the preferred port until reload, so a fallback port is unusable.
+  for (const region of regions) {
+    const runtime = runtimes.get(region);
+    if (runtime?.signedIn && runtime.portFallback !== true) add(descriptorFor(region));
+  }
+  for (const region of traeRegions) {
+    if (traeGateways.get(region)?.portFallback !== true) add(descriptorForTrae(region));
+  }
+  for (const region of qoderRegions) {
+    if (qoderGateways.get(region)?.portFallback !== true) add(descriptorForQoder(region));
+  }
+  if (doubaoEnabled && doubaoWorkGateway?.port() === DOUBAO_WORK_PORT) {
+    add(descriptorForDoubaoWork());
+  }
   const currentIds = new Set(current.map((provider) => provider.id));
   // One warming gateway must not lose its saved roster when a sibling connects.
   // Retention is scoped to that case alone: a gateway whose runtime exists and
@@ -2095,20 +2185,24 @@ function warmingDescriptor(provider) {
   for (const [region, id] of Object.entries(PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
     const runtime = runtimes.get(region);
-    if (runtime?.baseUrl === PLACEHOLDER_BASE_URL) return undefined;
+    if (runtime?.baseUrl === PLACEHOLDER_BASE_URL || runtime?.portFallback === true) return undefined;
     const { name, baseUrl } = descriptorFor(region);
     return { ...provider, name, baseUrl };
   }
   for (const [region, id] of Object.entries(TRAE_PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
+    if (traeGateways.get(region)?.portFallback === true) return undefined;
     const { name, baseUrl } = descriptorForTrae(region);
     return { ...provider, name, baseUrl };
   }
   for (const [region, id] of Object.entries(QODER_PROVIDER_ID_BY_REGION)) {
     if (id !== provider.id) continue;
+    if (qoderGateways.get(region)?.portFallback === true) return undefined;
     const { name, baseUrl } = descriptorForQoder(region);
     return { ...provider, name, baseUrl };
   }
+  if (provider.id === DOUBAO_WORK_PROVIDER_ID
+    && doubaoWorkGateway?.port() === DOUBAO_WORK_PORT) return descriptorForDoubaoWork(provider.models);
   return undefined;
 }
 
@@ -2128,6 +2222,7 @@ function warmingGatewayIds() {
     // No runtime yet, or one mid-connect: the roster is still on its way. A
     // region whose start failed is not on its way - it is not coming.
     if (gatewayStartFailures.has(region)) continue;
+    if (runtime?.portFallback === true) continue;
     if (runtime === undefined || runtime.connecting !== null) {
       ids.add(PROVIDER_ID_BY_REGION[region]);
     } else {
@@ -2143,12 +2238,19 @@ function warmingGatewayIds() {
       // A region whose start failed is not on its way, exactly as above.
       if (sourceStartFailures.has(sourceKey(source, region))) continue;
       const entry = gateways.get(region);
+      if (entry?.portFallback === true) continue;
       // No gateway yet, or one whose directory read has neither answered nor
       // failed: both are a roster still in flight.
       if (entry === undefined || (entry.gateway.models().length === 0 && entry.lastError === "")) {
         ids.add(idByRegion[region]);
       }
     }
+  }
+  if (sourceEnabled("doubao")
+    && doubaoWorkGateway?.port() === DOUBAO_WORK_PORT
+    && doubaoWorkGateway.models().length === 0
+    && doubaoModelsLoading()) {
+    ids.add(DOUBAO_WORK_PROVIDER_ID);
   }
   return ids;
 }
@@ -2162,7 +2264,7 @@ function warmingGatewayIds() {
  * what WorkBuddy's `connect` also does, by clearing before every attempt.
  */
 async function warmSourceDirectory(entry, signal, force = false) {
-  if (signal && signal.aborted) return false;
+  if (entry.retired || (signal && signal.aborted)) return false;
   // The timeout is not optional: folded into the composite signal it would be
   // dropped for a caller that passes no lifecycle signal — the user-invoked
   // refresh — leaving that path bounded only by the outer pass budget. So it
@@ -2179,10 +2281,10 @@ async function warmSourceDirectory(entry, signal, force = false) {
     if (warm.ok && warm.body !== null) await warm.body.cancel().catch(() => {});
     // A load that retired this pass while the response was in flight must not
     // write the next activation's manifest.
-    if (signal && signal.aborted) return false;
+    if (entry.retired || (signal && signal.aborted)) return false;
     entry.lastError = warm.ok ? "" : "directory answered HTTP " + warm.status + (reason ? ": " + reason : "");
   } catch (error) {
-    if (signal && signal.aborted) return false;
+    if (entry.retired || (signal && signal.aborted)) return false;
     // A read this pass gave up on is not a directory that failed: the gateway
     // is still holding a roster, or still fetching one, and a message the user
     // cannot act on is worse than no message.
@@ -2194,6 +2296,7 @@ async function warmSourceDirectory(entry, signal, force = false) {
   // reads as having disappeared across a restart. Publishing here is what makes
   // the row appear as soon as the directory really answered; a write that changes
   // nothing is a no-op.
+  if (entry.retired || (signal && signal.aborted)) return false;
   entry.warmSettled = true;
   if (entry.lastError === "" && entry.gateway.models().length > 0) syncDeclaration();
   return entry.lastError === "";
@@ -2241,7 +2344,7 @@ function abortWarmups() {
  */
 async function warmSourceDirectoryAtStartup(entry, signal) {
   for (let attempt = 1; attempt <= DIRECTORY_WARM_ATTEMPTS; attempt += 1) {
-    if (signal && signal.aborted) return false;
+    if (entry.retired || (signal && signal.aborted)) return false;
     if (await warmSourceDirectory(entry, signal)) return true;
     if (attempt >= DIRECTORY_WARM_ATTEMPTS) break;
     // The pause is part of the chain an abort has to stop, so it races the signal
@@ -2280,15 +2383,6 @@ const SOURCE_SPECS = {
     nativeOf: traeNativeOf,
     /** The user's alias, else the catalog name with its cost suffix - Trae's directory states a rate. */
     labelOf: modelLabel,
-    /** This region's sign-ins, in the order the panel's account pick and usage mode ask for. */
-    orderCredentials: async (region, rotate) => orderSourceCredentials(
-      "trae",
-      region,
-      sourceAccountsInPool("trae", region,
-        (await discoverSourceCredentials("trae", [region])).credentials, traeAccountId),
-      traeAccountId,
-      rotate,
-    ),
     /** Request identity is read from the machine's own Trae installs. */
     storageCandidates: () => traeStorageCandidates().filter((entry) => entry.source === "desktop"),
     failureKey: traeAccountId,
@@ -2304,15 +2398,6 @@ const SOURCE_SPECS = {
     nativeOf: qoderNativeOf,
     /** No cost suffix: Qoder's directory publishes no rate. */
     labelOf: (view) => view.name,
-    /** This region's sign-ins, in the order the panel's account pick and usage mode ask for. */
-    orderCredentials: async (region, rotate) => orderSourceCredentials(
-      "qoder",
-      region,
-      sourceAccountsInPool("qoder", region,
-        (await discoverSourceCredentials("qoder", [region])).credentials, qoderAccountId),
-      qoderAccountId,
-      rotate,
-    ).map(qoderClientCredential),
     failureKey: qoderAccountId,
   },
 };
@@ -2349,7 +2434,7 @@ async function createSourceRuntime(source, region) {
     region,
     // Only this region's sign-ins: the two gateways are not interchangeable, so
     // a CN request must never be answered by an international token.
-    credentials: async (purpose) => spec.orderCredentials(region, purpose === "chat"),
+    credentials: (purpose) => sourceGatewayCredentials(source, region, purpose),
     // Qoder's gateway signs its own requests, so it is told nothing here.
     ...desktopCandidates === undefined ? {} : {
       identity: (credential) => resolveTraeIdentity(desktopCandidates, credential.edition),
@@ -2376,7 +2461,7 @@ async function createSourceRuntime(source, region) {
     },
   });
   await gateway.ready;
-  const entry = { region, gateway, baseUrl: gateway.baseUrl(), portFallback: bound !== preferred, preferredPort: preferred, lastError: "", source, warmSettled: false };
+  const entry = { region, gateway, baseUrl: gateway.baseUrl(), portFallback: bound !== preferred, preferredPort: preferred, lastError: "", source, warmSettled: false, retired: false };
   // The same report WorkBuddy's runtime gives for its own fallback: a silent one
   // left the panel's address-drift row as the only hint that the published port
   // was not the one being served.
@@ -2409,15 +2494,20 @@ function trackSourceWork(key, stopping) {
   return stopping;
 }
 
-function trackSourceStop(source, region, gateway) {
+function retireSourceRuntime(entry) {
+  entry.retired = true;
+  return trackSourceStop(sourceKey(entry.source, entry.region), entry.gateway);
+}
+
+function trackSourceStop(key, gateway) {
   const stopping = (async () => {
     try {
       await gateway.close();
     } catch (error) {
-      log("warn", "[" + source + ":" + region + "] gateway did not close cleanly: " + safeMessage(error));
+      log("warn", "[" + key + "] gateway did not close cleanly: " + safeMessage(error));
     }
   })();
-  return trackSourceWork(sourceKey(source, region), stopping);
+  return trackSourceWork(key, stopping);
 }
 
 /** Start and stop one source's gateways so its map matches the source switch exactly. */
@@ -2431,7 +2521,7 @@ async function reconcileSourceGateways(source) {
     if (active.includes(region)) continue;
     spec.gateways.delete(region);
     sourceStartFailures.delete(sourceKey(source, region));
-    await trackSourceStop(source, region, entry.gateway);
+    await retireSourceRuntime(entry);
   }
   for (const region of active) {
     // A stopped service, a source switch flipped off while the directory read
@@ -2467,7 +2557,7 @@ async function reconcileSourceGateways(source) {
     try {
       const entry = await starting;
       if (!stillLoaded(generation) || !regionEnabled(source, region) || spec.gateways.has(region)) {
-        await trackSourceStop(source, region, entry.gateway);
+        await retireSourceRuntime(entry);
       } else {
         spec.gateways.set(region, entry);
         sourceStartFailures.delete(key);
@@ -2504,19 +2594,23 @@ function traeNativeOf(model) {
   // The larger window the same model accepts with Max mode on. Trae sells Max as
   // a separate tier: the row states both, and the default is not the ceiling.
   const maxWindow = positiveInteger(model.maxContextWindow, 0);
-  const ceiling = Math.max(devWindow, maxWindow);
+  const maxTokens = positiveInteger(model.maxTokens, DEFAULT_MAX_TOKENS);
+  // The serving route can change just above any regular or Max window.
+  const variantWindows = (model.variants ?? []).flatMap((v) => [v.contextWindow, v.maxContextWindow]);
+  const outputTiers = [...new Set([devWindow, maxWindow, ...variantWindows])]
+    .filter((size) => size > 0)
+    .sort((a, b) => a - b)
+    .map((contextWindow) => ({
+      contextWindow,
+      maxTokens: positiveInteger(traeVariantFor(model, contextWindow)?.maxTokens, maxTokens),
+    }));
   return {
     contextWindow: devWindow,
-    maxTokens: positiveInteger(model.maxTokens, DEFAULT_MAX_TOKENS),
+    maxTokens,
+    ...outputTiers.length > 1 ? { outputTiers } : {},
     // The highest window this model accepts, so the panel's ceiling is the model's
     // real room rather than the default tier's.
     ...maxWindow > devWindow ? { maxContextWindow: maxWindow } : {},
-    // The same model states a smaller output budget through the function that
-    // serves its Max tier, so the budget follows the window in force: keeping the
-    // default gets the wider budget, reaching for Max gets that function's own.
-    ...maxWindow > devWindow
-      ? { maxTokensAtCeiling: positiveInteger(traeVariantFor(model, ceiling)?.maxTokens, positiveInteger(model.maxTokens, DEFAULT_MAX_TOKENS)) }
-      : {},
     // The directory's own vision flag. An OpenAI image content block goes
     // through this gateway untouched (`prepareSoloBody` keeps the message list,
     // only turning a string into a text block), and a live request with a solid
@@ -2543,15 +2637,23 @@ function sourceDeclarationModels(source, region) {
   const key = source + ":" + region;
   const gateway = spec.gateways.get(region)?.gateway;
   if (!gateway) return [];
+  return declaredSourceModels(sourcePublishedModels(key, gateway.models(), spec.nativeOf), spec.labelOf);
+}
+
+function enabledSourceModels({ roster, selection }, limit = MAX_MODELS) {
+  if (!selection.enabledModelIds) return roster.slice(0, limit);
   const models = [];
-  const seen = new Set();
-  const roster = sourceRosterFor(key, gateway.models(), spec.nativeOf);
-  const enabled = gatewayEnabledIds(key, roster.map((view) => view.id));
+  const enabled = new Set(selection.enabledModelIds);
   for (const view of roster) {
-    const id = view.id;
-    if (id.length > MAX_MODEL_ID_LENGTH || seen.has(id)) continue;
-    if (enabled !== null && !enabled.has(id)) continue;
-    seen.add(id);
+    if (!enabled.has(view.id)) continue;
+    models.push(view);
+    if (models.length >= limit) break;
+  }
+  return models;
+}
+
+function declaredSourceModels(catalog, labelOf) {
+  return enabledSourceModels(catalog).map((view) => {
     const levels = view.thinkingLevels ?? view.nativeThinkingLevels ?? [];
     const reasoning = offersThinking(levels);
     const published = reasoning ? levels : ["off"];
@@ -2560,7 +2662,7 @@ function sourceDeclarationModels(source, region) {
       // Same label rule as WorkBuddy's declaration: the user's alias verbatim,
       // otherwise the catalog name - which keeps its cost suffix for a source
       // whose directory states a rate. See `labelOf`.
-      name: spec.labelOf(view),
+      name: labelOf(view),
       contextWindow: view.contextWindow,
       maxTokens: view.maxOutputTokens,
       supportsImages: view.supportsImages,
@@ -2572,10 +2674,8 @@ function sourceDeclarationModels(source, region) {
     if (published.includes(view.defaultThinkingLevel)) {
       entry.defaultThinkingLevel = view.defaultThinkingLevel;
     }
-    models.push(entry);
-    if (models.length >= MAX_MODELS) break;
-  }
-  return models;
+    return entry;
+  });
 }
 
 function traeDeclarationModels(region) {
@@ -2586,8 +2686,431 @@ function qoderDeclarationModels(region) {
   return sourceDeclarationModels("qoder", region);
 }
 
+function doubaoWorkNativeModel(model) {
+  const levels = model.reasoningLevels.map((level) => DOUBAO_THINKING_LEVELS[level.id]);
+  const thinkingLevels = HOST_THINKING_LEVELS.filter((level) => levels.includes(level));
+  const defaultThinkingLevel = DOUBAO_THINKING_LEVELS[model.defaultReasoningLevel];
+  return {
+    contextWindow: model.contextWindow,
+    maxContextWindow: model.maxContextWindow,
+    maxTokens: DEFAULT_DOUBAO_OUTPUT_BUDGET,
+    outputBudgetCeiling: 1_000_000,
+    supportsImages: model.supportsImages === true,
+    thinkingLevels,
+    defaultThinkingLevel: thinkingLevels.includes(defaultThinkingLevel) ? defaultThinkingLevel : thinkingLevels.at(-1),
+  };
+}
+
+// The live menu can change between sign-ins. Normalize the copy used by both
+// the panel and the declaration, leaving the saved preferences intact.
+function normalizeDoubaoOverride(override, native) {
+  if (override.supportsImages !== undefined && typeof override.supportsImages !== "boolean") delete override.supportsImages;
+  if (Array.isArray(override.thinkingLevels)) {
+    const allowed = native.thinkingLevels.filter((level) => override.thinkingLevels.includes(level));
+    if (allowed.length) override.thinkingLevels = allowed;
+    else delete override.thinkingLevels;
+  }
+  const levels = Array.isArray(override.thinkingLevels) ? override.thinkingLevels : native.thinkingLevels;
+  if (!levels.includes(override.defaultThinkingLevel)) delete override.defaultThinkingLevel;
+  if (!override.defaultThinkingLevel && levels.length && !levels.includes(native.defaultThinkingLevel)) {
+    override.defaultThinkingLevel = levels[0];
+  }
+}
+
+function doubaoWorkCatalogFor(models, account) {
+  if (Array.isArray(account?.modelCatalog)) return account.modelCatalog;
+  return account && account.id === doubaoWorkAccountState?.activeAccountId ? models : [];
+}
+
+function doubaoWorkCatalogEntries(models = doubaoWorkGateway?.models() || []) {
+  const state = doubaoWorkAccountState;
+  if (!state?.automatic || !state.accounts?.length) {
+    const account = selectedDoubaoWorkAccount(state);
+    return [{ account, models: doubaoWorkCatalogFor(models, account) }];
+  }
+  // Changing the edited account must not change which models fit the provider cap.
+  return state.accounts
+    .map((row) => ({ account: row, models: doubaoWorkCatalogFor(models, row) }))
+    .filter((entry) => entry.models.length > 0);
+}
+
+function doubaoWorkAccountModels(models = doubaoWorkGateway?.models() || [], account = selectedDoubaoWorkAccount()) {
+  const key = account ? DOUBAO_WORK_SOURCE + ":" + account.id : DOUBAO_WORK_SOURCE;
+  const accountModels = doubaoWorkCatalogFor(models, account);
+  if (!accountModels.length) return { key, roster: [], selection: { enabledModelIds: [] } };
+  return { ...sourcePublishedModels(key, accountModels, doubaoWorkNativeModel), key };
+}
+
+function enabledDoubaoAccountModels(models, account) {
+  // In automatic mode the provider cap applies to distinct IDs after merging accounts.
+  return enabledSourceModels(doubaoWorkAccountModels(models, account), doubaoWorkAccountState?.automatic ? Infinity : MAX_MODELS);
+}
+
+function doubaoWorkModelContextWindows(models = doubaoWorkGateway?.models() || []) {
+  const windows = new Map();
+  for (const entry of doubaoWorkCatalogEntries(models)) {
+    for (const model of enabledDoubaoAccountModels(entry.models, entry.account)) {
+      const window = positiveInteger(model.contextWindow, 0);
+      if (window <= 0) continue;
+      windows.set(model.id, Math.min(windows.get(model.id) ?? window, window));
+    }
+  }
+  return windows;
+}
+
+function doubaoWorkPublishedModels(models = doubaoWorkGateway?.models() || []) {
+  const state = doubaoWorkAccountState;
+  if (!state?.automatic || !state.accounts?.length) return doubaoWorkAccountModels(models);
+  const merged = new Map();
+  const levels = (view) => view.thinkingLevels ?? view.nativeThinkingLevels ?? [];
+  for (const entry of doubaoWorkCatalogEntries(models)) {
+    for (const view of enabledDoubaoAccountModels(entry.models, entry.account)) {
+      const existing = merged.get(view.id);
+      if (!existing) {
+        if (merged.size < MAX_MODELS) merged.set(view.id, view);
+        continue;
+      }
+      existing.supportsImages ||= view.supportsImages;
+      existing.contextWindow = Math.max(existing.contextWindow, view.contextWindow);
+      existing.thinkingLevels = HOST_THINKING_LEVELS.filter(level => levels(existing).includes(level) || levels(view).includes(level));
+      existing.defaultThinkingLevel ??= view.defaultThinkingLevel;
+    }
+  }
+  const roster = [...merged.values()];
+  return {
+    key: DOUBAO_WORK_SOURCE,
+    roster,
+    selection: { enabledModelIds: roster.map((view) => view.id) },
+  };
+}
+
+function doubaoWorkModelLimits(models, session) {
+  if (session) {
+    const account = doubaoWorkAccountState?.accounts.find((row) => row.session === session || row.session?.userId === session.userId);
+    if (!account) return new Map();
+    const enabled = enabledDoubaoAccountModels(account.modelCatalog ?? models, account);
+    return new Map(enabled.map((model) => [model.id, model]));
+  }
+  const enabled = enabledSourceModels(doubaoWorkPublishedModels(models));
+  return new Map(enabled.map((model) => [model.id, model]));
+}
+
+function doubaoWorkPanelModels() {
+  const account = selectedDoubaoWorkAccount();
+  const models = doubaoWorkCatalogFor(doubaoWorkGateway?.models() || [], account);
+  const published = doubaoWorkAccountModels(models, account);
+  const automatic = doubaoWorkAccountState?.automatic;
+  const enabled = enabledSourceModels(automatic ? doubaoWorkPublishedModels() : published);
+  const nativeById = new Map(models.map((model) => [model.id, model]));
+  const roster = published.roster.map((model) => {
+    const native = nativeById.get(model.id);
+    const options = native?.contextLengthOptions || [];
+    return {
+      ...model,
+      ...(options.length > 0 ? { contextWindowOptions: options.map(({ tokens }) => ({ tokens })) } : {}),
+    };
+  });
+  distinguishDoubaoModes(roster, enabled);
+  const publishedModelIds = automatic ? enabled.map(model => model.id) : undefined;
+  return { ...published, roster, publishedModelIds, models: enabled.length };
+}
+
+function selectedDoubaoWorkAccount(state = doubaoWorkAccountState) {
+  return state?.accounts.find((account) => account.id === state.activeAccountId);
+}
+
+function doubaoWorkChatAccounts(modelId, boundUserId, advance = true, prepare) {
+  const state = doubaoWorkAccountState;
+  if (!state?.automatic) return;
+  if (modelId && !doubaoWorkModelLimits().has(modelId)) return [];
+  const ready = [], depleted = [];
+  const now = Date.now();
+  for (const account of state.accounts) {
+    if (boundUserId && account.session.userId !== boundUserId) continue;
+    const models = doubaoWorkCatalogFor(doubaoWorkGateway?.models() || [], account);
+    const candidate = { id: account.id, session: account.session, models };
+    if (modelId && models.length) {
+      if (prepare) {
+        candidate.target = prepare(account.session, models);
+        if (!candidate.target) continue;
+      } else if (!boundUserId && !doubaoWorkModelLimits(models, account.session).has(modelId)) continue;
+    }
+    const quota = account.quota;
+    const packages = quota?.packages?.filter(pack => !pack.limit) ?? [];
+    if (!packages.length) packages.push({ remain: quota?.total, expiresAtMs: quota?.nearestExpiryMs });
+    noteSourceExpiry(DOUBAO_WORK_SOURCE, DOUBAO_WORK_REGION, account.id, packages);
+    const exhausted = quota?.total === 0
+      || packages.every((pack) => pack.remain === 0 || (pack.expiresAtMs > 0 && pack.expiresAtMs <= now));
+    if (exhausted) depleted.push(candidate);
+    else ready.push(candidate);
+  }
+  const order = (rows) => orderSourceCredentials(
+    DOUBAO_WORK_SOURCE, DOUBAO_WORK_REGION, rows,
+    (row) => row.id,
+    advance ? true : "peek",
+  );
+  return ready.length ? order(ready).concat(depleted) : order(depleted);
+}
+
+function doubaoWorkPanelAccount(account, label = account.label) {
+  const today = zonedDay();
+  const running = doubaoWorkCheckins.has(account.id);
+  const saved = account.checkin?.day === today ? account.checkin : undefined;
+  return {
+    id: account.id,
+    label,
+    active: account.id === doubaoWorkAccountState?.activeAccountId,
+    ...(account.quota ? { quota: account.quota } : {}),
+    ...(saved || running ? {
+      checkin: {
+        ...(saved?.checkedAt ? { checkedAt: saved.checkedAt } : {}),
+        status: running ? "pending" : saved.status || (saved.todayCheckedIn ? "already" : saved.active ? "pending" : "unavailable"),
+        active: running || saved.active === true,
+        todayCheckedIn: !running && saved.todayCheckedIn === true,
+        ...(running ? { running: true } : {}),
+        ...(saved?.submitted ? { submitted: true } : {}),
+        ...(saved?.code ? { code: saved.code } : {}),
+        ...(saved?.dailyCredit === undefined ? {} : { dailyCredit: saved.dailyCredit }),
+        ...(saved?.todayCredit === undefined ? {} : { todayCredit: saved.todayCredit }),
+        ...(saved?.message ? { message: saved.message } : {}),
+      },
+    } : {}),
+  };
+}
+
+function doubaoWorkAccountLabels(accounts) {
+  return uniqueSourceLabels(accounts, (account) => account.label, (account) => account.id);
+}
+
+function doubaoWorkPanelRow(accountId) {
+  const accounts = doubaoWorkAccountState?.accounts || [];
+  const index = accounts.findIndex((account) => account.id === accountId);
+  return index < 0 ? undefined : doubaoWorkPanelAccount(accounts[index], doubaoWorkAccountLabels(accounts)[index]);
+}
+
+function doubaoModelsLoading() {
+  const state = doubaoWorkAccountState;
+  return doubaoWorkGateway?.modelsLoading() === true || state?.accounts.some(
+    (account) => (state.automatic || account.id === state.activeAccountId) && doubaoCatalogRequests.has(account.session)) === true;
+}
+
+function doubaoWorkPanelState() {
+  const gateway = doubaoWorkGateway;
+  const accounts = doubaoWorkAccountState?.accounts || [];
+  const labels = doubaoWorkAccountLabels(accounts);
+  const loading = doubaoModelsLoading();
+  const failures = doubaoWorkAccountState?.automatic ? accounts.flatMap(({ session }, index) => {
+    const message = doubaoCatalogErrors.get(session);
+    return message ? [labels[index] + "：" + message] : [];
+  }) : [];
+  return {
+    enabled: sourceEnabled("doubao"),
+    login: doubaoWorkLogin?.status(),
+    endpoint: gateway ? gateway.baseUrl() + "/v1" : "",
+    accounts: accounts.map((account, index) => doubaoWorkPanelAccount(account, labels[index])),
+    activeAccountId: doubaoWorkAccountState?.activeAccountId || null,
+    selectionRevision: doubaoSelectionRevision(selectedDoubaoWorkAccount()),
+    automatic: doubaoWorkAccountState?.automatic === true,
+    distribution: sourceDistribution(DOUBAO_WORK_SOURCE),
+    loading,
+    checkinSupported: doubaoCheckinIsSupported(),
+    ...doubaoWorkPanelModels(),
+    error: loading ? "" : failures.join(" ") || gateway?.error() || sourceStartFailures.get(DOUBAO_WORK_KEY) || "",
+  };
+}
+
+function copyDoubaoAccountState() {
+  const state = doubaoWorkAccountState;
+  if (!state) return;
+  // Stage row edits for saving while preserving the session identities used by the gateway.
+  return { ...state, accounts: state.accounts.map((row) => ({ ...row })) };
+}
+
+function saveDoubaoAccountUpdate({ id, session }, update) {
+  const next = copyDoubaoAccountState();
+  const account = next?.accounts.find((row) => row.id === id && row.session === session);
+  if (!account) return false;
+  update(account);
+  saveDoubaoAccounts(doubaoWorkAccountDirectory, next);
+  doubaoWorkAccountState = next;
+  return true;
+}
+
+async function readDoubaoQuota(gateway, { session }, signal, withCheckin = false) {
+  let request = doubaoQuotaRequests.get(session);
+  if (!request) {
+    request = { quota: gateway.refreshQuota(session, signal), readers: 0 };
+    doubaoQuotaRequests.set(session, request);
+  }
+  // A quota-only reader can finish while the panel still awaits today's check-in.
+  request.readers++;
+  try {
+    if (withCheckin) {
+      request.daily ??= gateway.getDailyCheckin(session, signal).catch((error) => {
+        request.daily = undefined;
+        if (error?.name === "BrowserProfileCleanupError") throw error;
+        return undefined;
+      });
+    }
+    const [quota, daily] = await Promise.all([request.quota, withCheckin ? request.daily : undefined]);
+    if (doubaoQuotaRequests.get(session) === request) return { quota, daily };
+  } finally {
+    if (--request.readers === 0 && doubaoQuotaRequests.get(session) === request) doubaoQuotaRequests.delete(session);
+  }
+}
+
+function updateDailyCheckin(account, daily, day) {
+  const saved = account.checkin?.day === day ? account.checkin : undefined;
+  if (!daily || saved?.submitted || saved?.code === "CHECKIN_REWARD_FAILED") return;
+  if (doubaoWorkCheckins.get(account.id)?.session === account.session) return;
+  if (saved?.todayCheckedIn) {
+    if (daily.checkedInToday && saved.todayCredit === undefined) account.checkin = { ...saved, checkedAt: new Date().toISOString(), todayCredit: daily.reward };
+    return;
+  }
+  // A quota refresh only reads today's public state; it must not erase why the
+  // last check-in failed unless the fresh read brings a new result.
+  if (saved?.status === "error" && !daily.checkedInToday && !daily.rewardFailed) return;
+  const done = daily.checkedInToday && !daily.rewardFailed;
+  account.checkin = {
+    day, checkedAt: new Date().toISOString(), status: daily.rewardFailed ? "error" : done ? "already" : "pending",
+    active: !daily.rewardFailed, todayCheckedIn: done,
+    ...(daily.rewardFailed ? { code: "CHECKIN_REWARD_FAILED" } : {}),
+    ...(done ? { todayCredit: daily.reward } : { dailyCredit: daily.reward }),
+  };
+}
+
+function cancelDoubaoWorkCheckins() {
+  for (const { controller, task } of doubaoWorkCheckins.values()) {
+    controller.abort();
+    trackSourceWork(DOUBAO_WORK_KEY, task);
+  }
+  doubaoWorkCheckins.clear();
+}
+
+/** Whether the daily pass has a Doubao Work account to collect for. */
+function doubaoCheckinAvailable() {
+  return sourceEnabled("doubao") && doubaoCheckinIsSupported() && (doubaoWorkAccountState?.accounts?.length ?? 0) > 0;
+}
+
+function doubaoCheckinIsSupported() {
+  return typeof doubaoCheckinSupported !== "function" || doubaoCheckinSupported() === true;
+}
+
+async function performDoubaoWorkCheckin(account, reviewOnly) {
+  const accountId = account.id;
+  const day = zonedDay();
+  const previous = account.checkin?.day === day ? account.checkin : undefined;
+  const pending = previous?.submitted === true || previous?.code === "CHECKIN_REWARD_FAILED" ? previous : undefined;
+  if (previous?.todayCheckedIn || (reviewOnly && !pending)) return;
+  const controller = new AbortController();
+  const task = runDoubaoWorkCheckin(account, day, pending, reviewOnly, controller.signal).finally(() => {
+    if (doubaoWorkCheckins.get(accountId)?.task === task) doubaoWorkCheckins.delete(accountId);
+  });
+  doubaoWorkCheckins.set(accountId, { controller, task, session: account.session });
+  return task;
+}
+
+async function runDoubaoWorkCheckin(account, day, pending, reviewOnly, signal) {
+  let submitted = pending?.submitted === true;
+  try {
+    const gateway = await startDoubaoWorkGateway(loadGeneration);
+    if (signal.aborted) return;
+    const markSubmitted = () => {
+      signal.throwIfAborted();
+      day = zonedDay();
+      const saved = saveDoubaoAccountUpdate(account, (row) => {
+        row.checkin = { day, checkedAt: new Date().toISOString(), status: "pending", active: true, todayCheckedIn: false, submitted: true };
+      });
+      if (!saved) throw new Error("豆包工作账号已删除，无法提交签到。");
+      submitted = true;
+    };
+    const markClaimAborted = () => {
+      submitted = false;
+      saveDoubaoAccountUpdate(account, (row) => {
+        if (row.checkin?.day !== day || row.checkin?.submitted !== true) return;
+        delete row.checkin.submitted;
+        row.checkin.checkedAt = new Date().toISOString();
+        row.checkin.status = "pending";
+        row.checkin.active = true;
+        row.checkin.todayCheckedIn = false;
+      });
+    };
+    let result;
+    if (pending) {
+      result = await readDoubaoWorkCheckin(account.session, account.session.userId, doubaoWorkAccountDirectory, signal);
+      if (signal.aborted) return;
+      if (result.status === "pending") {
+        submitted = false;
+        pending = undefined;
+        if (reviewOnly && !result.message) result.message = "今日尚未签到，可重新签到。";
+      }
+    }
+    const shouldClaim = !pending && !reviewOnly;
+    if (shouldClaim) {
+      result = await claimDoubaoWorkCheckin(account.session, account.session.userId, doubaoWorkAccountDirectory, markSubmitted, signal, markClaimAborted);
+      if (signal.aborted) return;
+    }
+    const confirmed = result.status === "already" || result.status === "success";
+    let quota;
+    if (confirmed || shouldClaim) {
+      // A panel reader may still be waiting for daily status with a pre-claim balance.
+      doubaoQuotaRequests.delete(account.session);
+      try { quota = (await readDoubaoQuota(gateway, account, signal))?.quota; }
+      catch { if (confirmed) result.message = "签到已确认，积分刷新失败。"; }
+      if (signal.aborted) return;
+    }
+    const saved = saveDoubaoAccountUpdate(account, (row) => {
+      if (quota) row.quota = quota;
+      row.checkin = {
+        day,
+        checkedAt: new Date().toISOString(),
+        status: result.status,
+        active: result.status !== "unavailable",
+        todayCheckedIn: confirmed,
+        ...(submitted && !confirmed ? { submitted: true } : {}),
+        ...(pending?.code && !confirmed ? { code: pending.code } : {}),
+        ...(result.message ? { message: result.message } : {}),
+        ...(result.reward === undefined ? {} : confirmed ? { todayCredit: result.reward } : { dailyCredit: result.reward }),
+      };
+    });
+    if (!saved) throw new Error("豆包工作账号已删除，签到结果未保存。");
+  } catch (error) {
+    if (signal.aborted) {
+      if (error?.name === "BrowserProfileCleanupError") {
+        saveDoubaoAccountUpdate(account, (saved) => {
+          const dailyCredit = saved.checkin?.day === day ? saved.checkin.dailyCredit : undefined;
+          saved.checkin = { day, checkedAt: new Date().toISOString(), status: "error", active: false, todayCheckedIn: false, dailyCredit, ...(submitted ? { submitted: true } : {}), message: safeMessage(error) };
+        });
+      }
+      return;
+    }
+    saveDoubaoAccountUpdate(account, (saved) => {
+      const message = safeMessage(error);
+      const code = error?.code === "CHECKIN_REWARD_FAILED" ? error.code : pending?.code;
+      const dailyCredit = account.checkin?.day === day ? account.checkin.dailyCredit : undefined;
+      saved.checkin = { day, checkedAt: new Date().toISOString(), status: "error", active: false, todayCheckedIn: false, dailyCredit, ...(submitted ? { submitted: true } : {}), code, message };
+    });
+  }
+}
+
+function distinguishDoubaoModes(models, published = models) {
+  const chatNames = new Set(published.filter(model => model.id.endsWith(":chat")).map(modelLabel));
+  for (const model of models) {
+    if (model.id.endsWith(":chat") || !chatNames.has(model.name)) continue;
+    model.name += " (任务)";
+    // The panel prefers the display alias. The editor reads the original from selection.overrides.
+    if (model.alias) model.alias = model.name;
+  }
+}
+
+function doubaoWorkDeclarationModels() {
+  const models = declaredSourceModels(doubaoWorkPublishedModels(), modelLabel);
+  distinguishDoubaoModes(models);
+  return models;
+}
+
 /** One source's provider declaration, same shape as {@link descriptorFor}. */
-function descriptorForSource(source, region) {
+function descriptorForSource(source, region, models) {
   const spec = SOURCE_SPECS[source];
   const preferred = spec.ports[region];
   return {
@@ -2596,18 +3119,230 @@ function descriptorForSource(source, region) {
     baseUrl: "http://127.0.0.1:" + preferred + "/v1",
     apiStyle: "chat_completions",
     authKind: "none",
-    models: spec.declarationModels(region),
+    models: models ?? spec.declarationModels(region),
   };
 }
 
 /** One Trae provider declaration, same shape as {@link descriptorFor}. */
-function descriptorForTrae(region) {
-  return descriptorForSource("trae", region);
+function descriptorForTrae(region, models) {
+  return descriptorForSource("trae", region, models);
 }
 
 /** One Qoder provider declaration, same shape as {@link descriptorFor}. */
-function descriptorForQoder(region) {
-  return descriptorForSource("qoder", region);
+function descriptorForQoder(region, models) {
+  return descriptorForSource("qoder", region, models);
+}
+
+function descriptorForDoubaoWork(models = doubaoWorkDeclarationModels()) {
+  return {
+    id: DOUBAO_WORK_PROVIDER_ID,
+    name: DOUBAO_WORK_PROVIDER_NAME,
+    baseUrl: "http://127.0.0.1:" + DOUBAO_WORK_PORT + "/v1",
+    apiStyle: "chat_completions",
+    authKind: "none",
+    models,
+  };
+}
+
+function doubaoCatalogMessage(error) {
+  return error?.name === "TimeoutError" ? "豆包模型刷新超时，请稍后重试。" : safeMessage(error);
+}
+
+function readDoubaoAccountCatalog(gateway, account) {
+  const { session } = account;
+  const pending = doubaoCatalogRequests.get(session);
+  if (pending) return pending;
+  const signal = AbortSignal.timeout(REFRESH_PASS_BUDGET_MS);
+  const request = gateway.restoreModels(session, signal).catch((error) => {
+    const message = doubaoCatalogMessage(signal.reason ?? error);
+    doubaoCatalogErrors.set(session, message);
+    log("warn", "[doubao] model directory could not be loaded for " + account.id + ": " + message);
+  }).finally(() => doubaoCatalogRequests.delete(session));
+  doubaoCatalogRequests.set(session, request);
+  return request;
+}
+
+async function loadDoubaoModels(gateway, generation, refresh = false) {
+  const state = doubaoWorkAccountState;
+  if (!state?.automatic || !state.accounts.length) {
+    return refresh ? gateway.refreshModels(AbortSignal.timeout(REFRESH_PASS_BUDGET_MS)) : gateway.restoreModels();
+  }
+
+  // A pool-wide gateway refresh can switch the editor to the first account that answers.
+  const active = selectedDoubaoWorkAccount(state);
+  const restoring = !gateway.modelsLoading() && !gateway.models().length;
+  if (restoring && active?.modelCatalog?.length) gateway.setSession(active.session, active.modelCatalog);
+  const targets = state.accounts.filter(account => account !== active && (refresh || !account.modelCatalog?.length));
+  if (active && (refresh || restoring)) targets.unshift(active);
+  for (const account of targets) {
+    if (!stillLoaded(generation) || doubaoWorkGateway !== gateway || !doubaoWorkAccountState?.automatic) return;
+    if (!doubaoWorkAccountState.accounts.some(row => row.session === account.session)) continue;
+    await readDoubaoAccountCatalog(gateway, account);
+  }
+  if (refresh && targets.every(account => doubaoCatalogErrors.has(account.session))) {
+    throw new Error(doubaoWorkPanelState().error);
+  }
+}
+
+async function restoreDoubaoModels(gateway, generation) {
+  try { await loadDoubaoModels(gateway, generation); }
+  catch (error) { log("warn", "[doubao] model directory could not be loaded: " + safeMessage(error)); }
+  if (stillLoaded(generation) && doubaoWorkGateway === gateway) syncDeclaration();
+}
+
+function publishDoubaoWorkModels() {
+  const declaration = syncDeclaration();
+  if (declaration.ok !== true) throw new Error(declaration.error || "Provider declaration could not be written");
+  return declaration;
+}
+
+async function reconcileDoubaoWorkGateway() {
+  if (!sourceEnabled("doubao")) return stopDoubaoWorkGateway();
+  try {
+    await startDoubaoWorkGateway();
+  } catch (error) {
+    log("warn", "[doubao] " + DOUBAO_WORK_START_HINT + " " + safeMessage(error));
+  }
+}
+
+async function startDoubaoWorkGateway(generation = loadGeneration) {
+  const key = DOUBAO_WORK_KEY;
+  if (doubaoWorkGateway) return doubaoWorkGateway;
+  if (!stillLoaded(generation) || !sourceEnabled("doubao")) return;
+  const pending = sourceGatewayStarts.get(key);
+  if (pending) return pending;
+  const currentStart = () => stillLoaded(generation) && sourceGatewayStarts.get(key) === starting;
+  const starting = (async () => {
+    // Let the handle be registered before the first currentStart() check.
+    await Promise.resolve();
+    const closing = sourceGatewayStops.get(key);
+    if (closing) {
+      await Promise.allSettled(closing);
+      if (!currentStart()) return;
+    }
+    if (dataPath === "") throw new Error("Doubao Work storage is unavailable");
+    const directory = path.join(dataPath, "doubao-work");
+    const accountState = readDoubaoAccounts(directory);
+    if (!currentStart()) return;
+    // Keep saved accounts visible and removable even if the loopback port is
+    // occupied or the gateway fails to start.
+    doubaoWorkAccountDirectory = directory;
+    doubaoWorkAccountState = accountState;
+    const bound = await reservePort(DOUBAO_WORK_PORT);
+    if (!currentStart()) return;
+    if (bound === 0) throw new Error("Doubao Work loopback port " + DOUBAO_WORK_PORT + " is already in use");
+    const session = selectedDoubaoWorkAccount(accountState)?.session;
+    const gateway = createDoubaoWorkGateway({
+      port: bound,
+      logger: { warn: (...args) => log("warn", ...args) },
+      session,
+      browserDirectory: directory,
+      modelLimits: doubaoWorkModelLimits,
+      chatAccounts: doubaoWorkChatAccounts,
+      cachedModels: (session) => doubaoWorkAccountState?.accounts.find(row => row.session === session)?.modelCatalog,
+      onCatalogAccount: (selected) => {
+        const state = doubaoWorkAccountState;
+        const row = state?.accounts.find((account) => account.session === selected);
+        if (!state?.automatic || !row || gateway !== doubaoWorkGateway) throw new Error("豆包工作账号已切换，请刷新模型。");
+        const next = { ...state, activeAccountId: row.id };
+        saveDoubaoAccounts(directory, next);
+        doubaoWorkAccountState = next;
+      },
+      onModelCatalog: (selected, models) => {
+        if (gateway !== doubaoWorkGateway) return;
+        const next = copyDoubaoAccountState();
+        const row = next?.accounts.find((account) => account.session === selected);
+        if (!next || !row || !doubaoWorkAccountDirectory) return;
+        row.modelCatalog = [...models];
+        row.selectionRevision = doubaoSelectionRevision(row) + 1;
+        try {
+          saveDoubaoAccounts(doubaoWorkAccountDirectory, next);
+          doubaoWorkAccountState = next;
+          doubaoCatalogErrors.delete(selected);
+        } catch (error) {
+          doubaoCatalogErrors.set(selected, safeMessage(error));
+          log("warn", "[doubao] model directory could not be saved for " + row.id + ": " + safeMessage(error));
+        }
+      },
+      onAccountFailure: (session, kind, retryAfter) => {
+        const row = doubaoWorkAccountState?.accounts.find((account) => account.session === session);
+        if (row) noteSourceFailure(DOUBAO_WORK_SOURCE, DOUBAO_WORK_REGION, row.id, retryAfter, kind);
+      },
+      onLoopbackRefresh: () => {
+        if (gateway === doubaoWorkGateway) publishDoubaoWorkModels();
+      },
+      onSessionChanged: saved => {
+        if (doubaoWorkAccountState?.accounts.some((account) => account.session === saved)) saveDoubaoAccounts(directory, doubaoWorkAccountState);
+      },
+    });
+    const login = new DoubaoBrowserLogin(directory, saved => {
+      const callbackGeneration = loadGeneration;
+      if (!stillLoaded(callbackGeneration) || doubaoWorkGateway !== gateway) return;
+      const current = copyDoubaoAccountState();
+      if (!current) throw new Error("Doubao Work account storage is unavailable.");
+      const existing = current.accounts.find((account) => account.session.userId === saved.userId);
+      const account = existing || { id: randomUUID(), label: saved.name || "Doubao Work account", createdAt: new Date().toISOString(), session: saved };
+      account.label = saved.name || account.label;
+      account.session = saved;
+      if (!existing) current.accounts.push(account);
+      if (!current.activeAccountId || !current.accounts.some((row) => row.id === current.activeAccountId)) current.activeAccountId = account.id;
+      saveDoubaoAccounts(directory, current);
+      doubaoWorkAccountState = current;
+      clearSourceAuthenticationFailure(DOUBAO_WORK_SOURCE, DOUBAO_WORK_REGION, account.id);
+      if (current.activeAccountId === account.id) {
+        gateway.setSession(saved);
+        void restoreDoubaoModels(gateway, callbackGeneration);
+      } else if (current.automatic) {
+        void readDoubaoAccountCatalog(gateway, account)
+          .then(() => { if (stillLoaded(callbackGeneration) && doubaoWorkGateway === gateway) syncDeclaration(); });
+      }
+    });
+    try {
+      await gateway.ready;
+    } catch (error) {
+      await gateway.close().catch(() => {});
+      throw error;
+    }
+    if (!currentStart()) {
+      await gateway.close();
+      return undefined;
+    }
+    sourceStartFailures.delete(key);
+    doubaoWorkGateway = gateway;
+    doubaoWorkLogin = login;
+    if (session) void restoreDoubaoModels(gateway, generation);
+    return gateway;
+  })();
+  sourceGatewayStarts.set(key, starting);
+  try {
+    return await starting;
+  } catch (error) {
+    if (currentStart()) sourceStartFailures.set(key, safeMessage(error));
+    throw error;
+  } finally {
+    if (sourceGatewayStarts.get(key) === starting) sourceGatewayStarts.delete(key);
+  }
+}
+
+async function stopDoubaoWorkGateway() {
+  cancelDoubaoWorkCheckins();
+  const key = DOUBAO_WORK_KEY;
+  const starting = sourceGatewayStarts.get(key);
+  if (starting) {
+    sourceGatewayStarts.delete(key);
+    trackSourceWork(key, starting);
+  }
+  // A reload can install a new account and gateway while this one closes.
+  const gateway = doubaoWorkGateway;
+  const login = doubaoWorkLogin;
+  doubaoWorkGateway = undefined;
+  doubaoWorkLogin = undefined;
+  doubaoWorkAccountState = undefined;
+  doubaoWorkAccountDirectory = undefined;
+  doubaoQuotaRequests.clear();
+  sourceStartFailures.delete(key);
+  if (gateway) trackSourceStop(key, gateway);
+  await Promise.all([login?.cancel(), Promise.allSettled(sourceGatewayStops.get(key) ?? [])]);
 }
 
 /** One discovered Qoder sign-in, shaped as the client and gateway consume it. */
@@ -2615,6 +3350,7 @@ function qoderClientCredential(credential) {
   return {
     userID: credential.userID,
     token: credential.token,
+    ...credential.expiresAtMs === undefined ? {} : { expiresAtMs: credential.expiresAtMs },
     ...credential.name === "" ? {} : { name: credential.name },
     ...credential.email === "" ? {} : { email: credential.email },
     ...credential.machineID === undefined ? {} : { machineID: credential.machineID },
@@ -2729,8 +3465,9 @@ async function startRuntimes() {
     await waitForRuntimeStops();
     if (!stillLoaded(generation)) return;
   }
-  await Promise.all(activeRegions().map(async (region) => {
-    if (runtimes.has(region)) return;
+  for (const region of activeRegions()) {
+    if (!stillLoaded(generation)) return;
+    if (runtimes.has(region)) continue;
     try {
       const runtime = await startRuntimeOnce(region);
       await settleStartedRuntime(region, runtime, !stillLoaded(generation) || !activeRegions().includes(region));
@@ -2742,7 +3479,7 @@ async function startRuntimes() {
         log("warn", "[workbuddy:" + region + "] gateway could not start: " + safeMessage(error));
       }
     }
-  }));
+  }
 }
 
 /**
@@ -2952,6 +3689,7 @@ async function connect(runtime, force) {
         runtime.catalogRetryTimer = undefined;
       }
     } catch (error) {
+      if (runtime.stopped) return false;
       runtime.lastWarning = "model list failed: " + safeMessage(error);
       // Keep the previous roster (or the static fallback), but do not count a
       // failed read as a fresh one: stamping it fresh parked that fallback - and
@@ -2985,6 +3723,7 @@ function catalogFresh(runtime) {
  * and is what keeps the poll alive until the numbers actually land.
  */
 function refreshNeeded() {
+  if (settings === unreadSettings) return !serviceStopped;
   // A stopped service has nothing left to refresh, and the passes that would
   // have cleared this state are refused while it is stopped - so answering
   // "still detecting" here left the panel's header busy for good. A disabled
@@ -2996,12 +3735,13 @@ function refreshNeeded() {
     if (runtime.connecting) return true;
     if (!catalogFresh(runtime)) return true;
   }
-  return probesStale() || cooldownPending();
+  return probesStale() || sourceCheckinsStale() || cooldownPending();
 }
 
 /** True while any pool account's cached billing answers are missing or old. */
 function probesStale() {
   const now = Date.now();
+  const day = zonedDay();
   for (const account of core.pool.list()) {
     // A cooling account that is not held for a spent balance is read for its
     // check-in only (see statusDocument), so it can never have a full cache
@@ -3014,7 +3754,8 @@ function probesStale() {
       || core.pool.isDisabled(account.id)
       || !regionEnabled("workbuddy", regionOf(account.credential.domain))) continue;
     const cached = probeCache.get(account.id);
-    if (cached === undefined) return true;
+    if (cached === undefined || cached.spentHold !== core.pool.spentHold(account.id)) return true;
+    if (regionOf(account.credential.domain) === "cn" && cached.checkinDay !== day) return true;
     // A failed read carries no balance, so it is retried sooner than a good
     // one: otherwise the readout sits on "—" until the full cache window ends.
     const ttl = cached.value.creditsError !== undefined ? PROBE_RETRY_MS : PROBE_TTL_MS;
@@ -3026,6 +3767,21 @@ function probesStale() {
     if (cached.checkinOnly === true) return true;
   }
   return false;
+}
+
+function sourceCheckinsStale(day = zonedDay()) {
+  const now = Date.now();
+  return traeAccountRows.some((row) => row.region === "cn"
+    && row.checkin !== undefined && row.checkin.day !== day
+    && sourceAccountProbeable("trae", row.region, row.id, { expiresAtMs: row.expiresAt }, now));
+}
+
+function invalidateStaleSourceCheckins(day = zonedDay()) {
+  for (const row of traeAccountRows) {
+    if (row.region !== "cn" || row.checkin === undefined || row.checkin.day === day) continue;
+    delete row.checkinError;
+    row.checkin = { ...row.checkin, todayCheckedIn: false, deviceCheckedIn: false };
+  }
 }
 
 /**
@@ -3072,8 +3828,8 @@ function stalePass() {
 function scheduleRefresh(reason) {
   // A stopped service owns no gateways: the timer would fire, run a pass that
   // returns at its own guard, and hold the loop for nothing.
-  if (serviceStopped) return;
-  if (refreshTimer !== null || refreshInflight !== null) {
+  if (serviceStopped || refreshTimer !== null) return;
+  if (refreshInflight !== null) {
     // The panel polls `xd.state` while a pass is in flight and asks for a
     // refresh on every poll. That is not a new request: the pass it is watching
     // is the answer. Pending it here made one panel open run pass after pass,
@@ -3194,6 +3950,7 @@ async function refreshAll(reason, force, afterChange = false) {
       if (!stillLoaded(generation)) return stalePass();
     }
     for (const region of activeRegions()) {
+      if (!stillLoaded(generation)) return stalePass();
       // Gateways a settings change retired may still be closing; their ports
       // are only reusable once those closes settle. `startRuntimes` drains the
       // same list before it binds, for the same reason - see
@@ -3237,12 +3994,15 @@ async function refreshAll(reason, force, afterChange = false) {
       // other caller does (switched off, or already registered by a reload).
       await settleStartedRuntime(region, runtime, !stillLoaded(generation) || !activeRegions().includes(region));
     }
+    if (!stillLoaded(generation)) return stalePass();
     // Trae gateways follow the same switch, and are reconciled before the
     // declaration is written so their rows can join this run's publish.
     await settleWithin(reconcileTraeGateways(), left());
     if (!stillLoaded(generation)) return stalePass();
     // Qoder gateways follow the same switch on the same terms.
     await settleWithin(reconcileQoderGateways(), left());
+    if (!stillLoaded(generation)) return stalePass();
+    await settleWithin(reconcileDoubaoWorkGateway(), left());
     if (!stillLoaded(generation)) return stalePass();
     // The Trae and Qoder strips list their own local sign-ins, which no pool
     // cache holds; read them here so the panel can show who is found. A failed
@@ -3310,7 +4070,7 @@ const sourceRowReads = new WeakMap();
 /** Disambiguated labels by `region + "\n" + user id`, so a gateway that only has
  *  a credential names the same row the panel does. Reset on every activation. */
 let traeLabelOverrides = new Map();
-let qoderProfileLabels = new Map();
+const qoderProfileLabels = new Map();
 
 /** Prefer Trae's email over generated usernames when naming an account. */
 function traeBaseLabel(credential) {
@@ -3344,8 +4104,8 @@ function qoderBaseLabel(credential) {
     || qoderProfileLabels.get(qoderAccountId(credential)) || credential.userID;
 }
 
-function qoderAccountId(credential, region) {
-  return sourceAccountId(region ?? credential.region, credential.userID);
+function qoderAccountId(credential, region = credential.region) {
+  return sourceAccountId(region, credential.userID);
 }
 
 /**
@@ -3366,14 +4126,23 @@ const SOURCE_ACCOUNTS_BUDGET_MS = 8000;
  * reads, so the deadline above is what bounds that list instead.
  */
 const SOURCE_PROBE_TIMEOUT_MS = 8000;
+
+function traeCheckinEligible(credential) {
+  return credential.source === "desktop" || credential.managed === true;
+}
+
+function traeCheckinReason(result) {
+  return "code " + result.code + (result.message ? " " + safeMessage(result.message) : "");
+}
+
 /**
  * Read one Trae account's check-in state and quota for its card. Quota is the
  * verified pay endpoint (`web_user_ent_usage`, same surface dsh-connect-trae
  * ships); the check-in row is CN-only. A failed probe keeps the previous
  * row's figures — a flaky network is not "no quota".
  */
-async function traeRowProbe(credential, previous) {
-  if (sourceCredentialExpired(credential, Date.now())) return previous;
+async function traeRowProbe(credential, previous, { active, fetchImpl }) {
+  const checkinEligible = traeCheckinEligible(credential);
   const signal = AbortSignal.any([sourceAccess.signal, AbortSignal.timeout(SOURCE_PROBE_TIMEOUT_MS)]);
   try {
     const desktopCandidates = traeStorageCandidates().filter((entry) => entry.source === "desktop");
@@ -3381,6 +4150,7 @@ async function traeRowProbe(credential, previous) {
     const identity = () => identityRead ??= (credential.source === "desktop" ? pickTraeStorageIdentity : resolveTraeIdentity)(desktopCandidates, credential.edition);
     const client = new TraeSoloUpstreamClient({
       credential: async () => credential,
+      fetchImpl,
       identity,
     });
     // The international region is subscription-based: it has no Work-credit
@@ -3393,29 +4163,40 @@ async function traeRowProbe(credential, previous) {
         usage: pay.plan === "" ? undefined : { plan: { name: pay.plan, inTrial: pay.inTrial } },
       };
     }
-    const deviceId = traePerAccountCheckinDevice()
+    const deviceId = checkinEligible && traePerAccountCheckinDevice()
       ? traeCheckinDeviceIdOf(await identity(), traeAccountId(credential)) : undefined;
-    const [status, usage] = await Promise.all([
-      client.fetchCheckinStatus(signal, deviceId),
+    if (!active()) return previous;
+    const [daily, quota] = await Promise.allSettled([
+      checkinEligible
+        ? client.fetchCheckinStatus(signal, deviceId).then((status) => ({ status, day: zonedDay() }))
+        : undefined,
       client.fetchUsageSummary(signal),
     ]);
+    const balance = quota.status === "fulfilled"
+      ? { usage: { credits: traeSourceCredits(quota.value) } }
+      : { usage: previous?.usage, usageError: true };
+    if (daily.status === "rejected") return { ...balance, checkinError: safeMessage(daily.reason) };
+    const { status, day } = daily.value ?? {};
+    if (!status) return balance;
+    if (status.code === TRAE_CHECKIN_DEVICE_CLAIMED) {
+      return { ...balance, checkin: { active: true, todayCheckedIn: false, deviceCheckedIn: true, day } };
+    }
+    if (status.code !== 0) return { ...balance, checkinError: traeCheckinReason(status) };
     return {
-      checkin: status && {
+      ...balance,
+      checkin: {
         active: status.enable !== false,
         todayCheckedIn: status.checkedIn === true,
         deviceCheckedIn: status.didCheckedIn === true,
+        day,
         credits: status.credits,
         // The member bonus is omitted because the status does not establish membership.
         amount: status.credits,
         unit: "credits",
       },
-      // The same credit shape a pool account uses, so one renderer draws
-      // both: the total is what is left, and every pack carries its own
-      // expiry — a daily check-in reward is one of those packs.
-      usage: { credits: traeSourceCredits(usage) },
     };
   } catch {
-    return previous;
+    return { ...previous, usageError: true };
   }
 }
 
@@ -3439,19 +4220,36 @@ function traeSourceCredits(usage) {
   };
 }
 
+function qoderCreditUsage(packages) {
+  // No quota is different from a reported pool with zero credits.
+  if (packages.length === 0) return undefined;
+  return { credits: { total: packages.reduce((sum, pack) => sum + pack.remain, 0), packages } };
+}
+
+function sourceUsageAt(source, usage, now) {
+  const credits = usage?.credits;
+  if (!credits) return usage;
+  const packages = credits.packages.filter((pack) => pack.expiresAtMs === undefined || pack.expiresAtMs > now);
+  if (packages.length === credits.packages.length) return usage;
+  // Trae reports its account total independently of the visible packs.
+  return source === "qoder" ? qoderCreditUsage(packages) : { credits: { ...credits, packages } };
+}
+
 /** Read one Qoder account's quota, reduced for the card. */
-async function qoderRowProbe(credential, previous) {
-  if (sourceCredentialExpired(credential, Date.now())) return previous;
+async function qoderRowProbe(credential, previous, { active, fetchImpl }) {
   const signal = AbortSignal.any([sourceAccess.signal, AbortSignal.timeout(SOURCE_PROBE_TIMEOUT_MS)]);
   try {
-    const client = new QoderUpstreamClient({ region: credential.region, credential: async () => qoderClientCredential(credential) });
+    const client = new QoderUpstreamClient({
+      region: credential.region,
+      credential: async () => qoderClientCredential(credential),
+      fetchImpl,
+    });
     const usage = await client.fetchUsage(signal);
-    let profileLabel = qoderProfileLabels.get(qoderAccountId(credential));
-    if (!credential.name && !credential.email && !qoderProfileLabels.has(qoderAccountId(credential))) {
+    let profileLabel;
+    if (!credential.name && !credential.email && !qoderProfileLabels.has(previous.id) && active()) {
       try {
         const profile = await client.fetchUserInfo(signal);
         profileLabel = profile.name || profile.email;
-        if (profileLabel) qoderProfileLabels.set(qoderAccountId(credential), profileLabel);
       } catch {}
     }
     const planExpiry = usage.expiresAtMs !== undefined
@@ -3476,50 +4274,59 @@ async function qoderRowProbe(credential, previous) {
         ...pack.expiresAtMs === undefined ? {} : { expiresAtMs: pack.expiresAtMs },
       })),
     ];
-    // No pool at all reports no credits rather than a total of zero, which
-    // would read as "spent it all".
-    const credits = packages.length === 0 ? undefined : {
-      total: packages.reduce((sum, pack) => sum + pack.remain, 0),
-      packages,
-    };
-    return {
-      ...(profileLabel ? { label: profileLabel } : {}),
-      ...(credits === undefined ? {} : { usage: { credits } }),
-    };
+    return { profileLabel, usage: qoderCreditUsage(packages) };
   } catch {
-    return previous;
+    return { usage: previous?.usage, usageError: true };
   }
 }
 
-/** The roster and composer share this row; only its latest probe writes credits and expiry. */
+/** The roster and composer share this row. Only its latest probe writes credits. */
 async function refreshSourceRow(source, credential, row, current) {
   if (source === "trae") {
     row.loginSource = credential.source;
     row.app = traeAppLabelOf(credential);
   }
-  const read = source === "trae" ? traeRowProbe(credential, row) : qoderRowProbe(credential, row);
+  const active = () => current() && sourceAccountProbeable(source, row.region, row.id, credential, Date.now());
+  // Trae can await device identity and Qoder can retry a different usage endpoint.
+  const fetchImpl = (url, init) => {
+    if (!active()) throw new Error("Source account probe cancelled");
+    return fetch(url, init);
+  };
+  const probeRow = source === "trae" ? traeRowProbe : qoderRowProbe;
+  const read = probeRow(credential, row, { active, fetchImpl });
   sourceRowReads.set(row, read);
   const probe = await read;
-  if (!current() || sourceRowReads.get(row) !== read) return;
+  if (sourceRowReads.get(row) !== read) return;
   sourceRowReads.delete(row);
+  if (!active()) return;
   row.usage = probe?.usage;
+  row.usageError = probe?.usageError;
   row.checkin = probe?.checkin;
-  if (source === "qoder" && probe?.label) row.label = probe.label;
-  noteSourceExpiry(source, row.region, row.id, row.usage?.credits?.packages);
+  if (source === "trae") row.checkinError = probe?.checkinError;
+  if (source === "qoder" && probe?.profileLabel) {
+    qoderProfileLabels.set(row.id, probe.profileLabel);
+    row.label = probe.profileLabel;
+  }
 }
 
 async function refreshSourceAccounts(generation = loadGeneration) {
   const sequence = ++sourceAccountsReadSequence;
   const signal = sourceAccess.signal;
   const current = () => stillLoaded(generation) && !signal.aborted && sequence === sourceAccountsReadSequence;
-  const now = Date.now();
+  // A region whose scan reported a failed read may still hold accounts it could
+  // not open; keep that region's state until a complete scan says they are gone.
+  const incomplete = new Set();
   try {
     const regions = activeTraeRegions();
     if (regions.length > 0) {
       const found = await discoverSourceCredentials("trae", regions);
       if (!current()) return;
+      for (const failure of found.failures) incomplete.add(sourceRegionKey("trae", traeRegionOfCredential(failure)));
       const allLabels = uniqueSourceLabels(found.credentials, traeBaseLabel, (credential) => credential.userId);
       const overrides = new Map();
+      // One index per pass: rescanning the previous list for every discovered
+      // account made a refresh quadratic.
+      const previousRows = new Map(traeAccountRows.map((row) => [row.id, row]));
       // These probes are independent, and none of them paces the upstream, so
       // they read at once rather than adding one bound per account: a machine
       // with several Trae sign-ins would otherwise spend the whole panel budget
@@ -3527,7 +4334,7 @@ async function refreshSourceAccounts(generation = loadGeneration) {
       const rows = await Promise.all(found.credentials.map(async (credential, index) => {
         const region = traeRegionOfCredential(credential);
         const id = traeAccountId(credential);
-        const row = traeAccountRows.find((entry) => entry.id === id) || { id, region };
+        const row = previousRows.get(id) || { id, region };
         const label = allLabels[index];
         overrides.set(id, label);
         row.label = label;
@@ -3538,12 +4345,21 @@ async function refreshSourceAccounts(generation = loadGeneration) {
           refreshError: credential.refreshError,
           email: credential.email === label ? undefined : credential.email,
           expiresAt: credential.expiresAtMs,
-          expired: sourceCredentialExpired(credential, now),
         });
-        await refreshSourceRow("trae", credential, row, current);
+        // A parked or expired account keeps its display row, but its balance and
+        // check-in state are not read: the pool never serves it.
+        if (sourceAccountProbeable("trae", region, id, credential, Date.now())) {
+          await refreshSourceRow("trae", credential, row, current);
+        } else if (!traeCheckinEligible(credential)) {
+          sourceRowReads.delete(row);
+          delete row.checkin;
+          delete row.checkinError;
+        }
         return row;
       }));
       if (!current()) return;
+      const now = Date.now();
+      rows.forEach((row, index) => { row.expired = sourceCredentialExpired(found.credentials[index], now); });
       traeLabelOverrides = overrides;
       traeAccountRows = rows;
     } else {
@@ -3551,6 +4367,7 @@ async function refreshSourceAccounts(generation = loadGeneration) {
       traeAccountRows = [];
     }
   } catch (error) {
+    for (const region of activeTraeRegions()) incomplete.add(sourceRegionKey("trae", region));
     log("warn", "listing Trae sign-ins failed: " + safeMessage(error));
   }
   try {
@@ -3558,10 +4375,12 @@ async function refreshSourceAccounts(generation = loadGeneration) {
     if (regions.length > 0) {
       const found = await discoverSourceCredentials("qoder", regions);
       if (!current()) return;
+      for (const failure of found.failures) incomplete.add(sourceRegionKey("qoder", failure.region));
       const allLabels = uniqueSourceLabels(found.credentials, qoderBaseLabel, (credential) => credential.userID);
+      const previousRows = new Map(qoderAccountRows.map((row) => [row.id, row]));
       const rows = found.credentials.map((credential, index) => {
         const id = qoderAccountId(credential);
-        const row = qoderAccountRows.find((entry) => entry.id === id) || { id, region: credential.region };
+        const row = previousRows.get(id) || { id, region: credential.region };
         row.label = allLabels[index];
         row.managed = credential.managed === true;
         row.local = credential.local === true;
@@ -3569,43 +4388,49 @@ async function refreshSourceAccounts(generation = loadGeneration) {
         row.refreshErrorReason = credential.refreshErrorReason;
         row.email = credential.email;
         row.expiresAt = credential.expiresAtMs;
-        row.expired = sourceCredentialExpired(credential, now);
         return row;
       });
-      // Qoder's probes are paced on purpose, so this one cannot read at once the
-      // way Trae's does; it is bounded instead. Past the deadline a row keeps
-      // the figures it already has rather than the list being dropped whole.
+      // Pace Qoder reads and resume at the next eligible row when the budget runs out.
       const deadline = Date.now() + SOURCE_ACCOUNTS_BUDGET_MS;
-      let probed = 0;
-      while (probed < found.credentials.length) {
+      let remaining = rows.length;
+      let needsDelay = false;
+      while (remaining > 0) {
         if (!current()) return;
-        if (probed > 0) {
+        if (Date.now() >= deadline) break;
+        const index = qoderProbeStart % rows.length;
+        const row = rows[index];
+        const credential = found.credentials[index];
+        const probeable = sourceAccountProbeable("qoder", row.region, row.id, credential, Date.now());
+        if (probeable && needsDelay) {
           if (deadline - Date.now() <= QODER_PROBE_DELAY_MS) break;
           await delay(QODER_PROBE_DELAY_MS);
-          if (!current()) return;
-          if (Date.now() >= deadline) break;
+          needsDelay = false;
+          continue; // Recheck this account after the wait.
         }
-        const index = qoderProbeStart % found.credentials.length;
-        const credential = found.credentials[index];
-        const row = rows[index];
-        if (Date.now() >= deadline) break;
-        qoderProbeStart = (index + 1) % found.credentials.length;
-        probed += 1;
+        qoderProbeStart = (index + 1) % rows.length;
+        remaining -= 1;
+        if (!probeable) continue;
         await refreshSourceRow("qoder", credential, row, current);
+        needsDelay = true;
       }
-      const labels = uniqueSourceLabels(found.credentials, qoderBaseLabel, (credential) => credential.userID);
-      rows.forEach((row, index) => { row.label = labels[index]; });
       if (!current()) return;
+      const labels = uniqueSourceLabels(found.credentials, qoderBaseLabel, (credential) => credential.userID);
+      const now = Date.now();
+      rows.forEach((row, index) => {
+        row.label = labels[index];
+        row.expired = sourceCredentialExpired(found.credentials[index], now);
+      });
       qoderAccountRows = rows;
     } else {
       if (!current()) return;
       qoderAccountRows = [];
     }
   } catch (error) {
+    for (const region of activeQoderRegions()) incomplete.add(sourceRegionKey("qoder", region));
     log("warn", "listing Qoder sign-ins failed: " + safeMessage(error));
   }
   if (!current()) return;
-  pruneSourceState();
+  pruneSourceState(incomplete);
   // Migrate exact legacy labels once; a now-ambiguous name cannot identify its old account.
   if (Object.values(settings.preferredSourceAccounts ?? {}).some((value) => typeof value === "string" && value !== "")) {
     await mutateSettings("preferredSourceAccounts", (stored) => {
@@ -3624,19 +4449,36 @@ async function refreshSourceAccounts(generation = loadGeneration) {
   }
 }
 
-/** Release holds and pack expiries for accounts that left the roster. */
-function pruneSourceState() {
+/** Release holds, pack expiries and rotation cursors for accounts that left a fully scanned roster. */
+function pruneSourceState(incompleteRegions = new Set()) {
   const live = new Set();
   for (const row of traeAccountRows) live.add(accountStateKey("trae", row.region, row.id));
   for (const row of qoderAccountRows) live.add(accountStateKey("qoder", row.region, row.id));
+  for (const row of doubaoWorkAccountState?.accounts || []) live.add(accountStateKey(DOUBAO_WORK_SOURCE, DOUBAO_WORK_REGION, row.id));
+  const stale = (key) => {
+    const split = key.indexOf("\n");
+    if (split === -1) return false;
+    return !incompleteRegions.has(key.slice(0, split)) && !live.has(key);
+  };
   for (const key of [...sourceFailureHold.keys()]) {
-    if (!live.has(key)) sourceFailureHold.delete(key);
+    if (stale(key)) sourceFailureHold.delete(key);
   }
   for (const key of sourceCredentialTokens.keys()) {
-    if (!live.has(key)) sourceCredentialTokens.delete(key);
+    if (stale(key)) sourceCredentialTokens.delete(key);
   }
   for (const key of [...sourceCreditExpiry.keys()]) {
-    if (!live.has(key)) sourceCreditExpiry.delete(key);
+    if (stale(key)) sourceCreditExpiry.delete(key);
+  }
+  for (const key of [...sourceRotation.keys()]) {
+    const split = key.indexOf("\n");
+    if (split === -1) continue;
+    const regionKey = key.slice(0, split);
+    if (incompleteRegions.has(regionKey)) continue;
+    let ids;
+    try { ids = JSON.parse(key.slice(split + 1)); } catch { ids = undefined; }
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !live.has(regionKey + "\n" + id))) {
+      sourceRotation.delete(key);
+    }
   }
 }
 
@@ -3760,14 +4602,33 @@ function applyProbe(row, probe) {
  * `pending` so the panel can say it is still reading, and the caller refreshes
  * behind the first paint.
  */
-async function accountProbe(account, allowNetwork, checkinOnly = false) {
+async function accountProbe(account, allowNetwork, checkinOnly = false, options = {}) {
+  if (allowNetwork !== true) return accountProbeRead(account, allowNetwork, checkinOnly, options);
+  const key = loadGeneration + ":" + account.id + ":" + (checkinOnly ? "checkin" : "full");
+  const pending = accountProbeInflight.get(key);
+  if (pending !== undefined) return pending;
+  const read = accountProbeRead(account, allowNetwork, checkinOnly, options);
+  accountProbeInflight.set(key, read);
+  try {
+    return await read;
+  } finally {
+    if (accountProbeInflight.get(key) === read) accountProbeInflight.delete(key);
+  }
+}
+
+async function accountProbeRead(account, allowNetwork, checkinOnly = false, { force = false } = {}) {
   const generation = loadGeneration;
   const region = regionOf(account.credential.domain);
+  const day = region === "cn" ? zonedDay() : undefined;
   checkinOnly = checkinOnly && region === "cn";
   let cached = probeCache.get(account.id);
   if (cached !== undefined && cached.region !== region) {
     probeCache.delete(account.id);
     cached = undefined;
+  }
+  if (cached !== undefined && day !== undefined && cached.checkinDay !== day) {
+    delete cached.value.checkin;
+    delete cached.value.checkinError;
   }
   if (allowNetwork !== true) {
     return cached === undefined ? { pending: true } : cached.value;
@@ -3776,11 +4637,13 @@ async function accountProbe(account, allowNetwork, checkinOnly = false) {
   // balance) writes a value without credits.
   // Treating that entry as fresh for the full read that follows kept the balance
   // blank until the next TTL, and `probesStale` stopped asking for it.
-  const cachedFresh = cached !== undefined
+  const spentHold = core.pool.spentHold(account.id);
+  const cachedFresh = cached !== undefined && cached.spentHold === spentHold
+    && (day === undefined || cached.checkinDay === day)
     && Date.now() - cached.atMs < (cached.value.creditsError !== undefined ? PROBE_RETRY_MS : PROBE_TTL_MS);
   const cachedHasCredits = cached !== undefined
     && (cached.value.credits !== undefined || cached.value.creditsError !== undefined);
-  if (cachedFresh && (checkinOnly
+  if (!force && cachedFresh && (checkinOnly
     || (cached.checkinOnly !== true && cachedHasCredits))) return cached.value;
   // A sign-in the upstream refused is held, and the row carries the hold: no
   // read is spent on it, so the panel stops paying two upstream calls every
@@ -3823,7 +4686,7 @@ async function accountProbe(account, allowNetwork, checkinOnly = false) {
     } catch (error) {
       value.creditsError = safeMessage(error);
     }
-    if (generation !== loadGeneration) return { pending: true };
+    if (generation !== loadGeneration || !workbuddyAccountEnabled(account)) return { pending: true };
   }
   let checkinRead = reads.checkin;
   if (region === "cn") {
@@ -3848,12 +4711,12 @@ async function accountProbe(account, allowNetwork, checkinOnly = false) {
   if (generation !== loadGeneration) return { pending: true };
   const latest = probeCache.get(account.id);
   if (latest !== cached) return latest?.value ?? { pending: true };
-  const balanceUpdated = !checkinOnly && balanceRead > reads.balance;
+  // The account may have run out of credits while the balance or check-in was in flight.
+  const balanceUpdated = !checkinOnly && balanceRead > reads.balance && spentHold === core.pool.spentHold(account.id);
   const checkinUpdated = checkinRead > reads.checkin;
   if (!balanceUpdated && !checkinUpdated) return cached.value;
   const stored = { ...cached.value };
   if (balanceUpdated) {
-    delete stored.credits;
     delete stored.creditsError;
     if (value.credits !== undefined) {
       stored.credits = value.credits;
@@ -3861,9 +4724,11 @@ async function accountProbe(account, allowNetwork, checkinOnly = false) {
         core.pool.setCreditBalance(account.id, value.credits.total, value.credits.nearestExpiryMs);
       }
     } else {
+      // Keep the last known balance alongside the refresh error.
       stored.creditsError = value.creditsError;
     }
     reads.balance = balanceRead;
+    cached.spentHold = core.pool.spentHold(account.id);
     cached.checkinOnly = false;
   }
   if (checkinUpdated) {
@@ -3872,6 +4737,7 @@ async function accountProbe(account, allowNetwork, checkinOnly = false) {
     if (value.checkin !== undefined) stored.checkin = value.checkin;
     else stored.checkinError = value.checkinError;
     reads.checkin = checkinRead;
+    cached.checkinDay = day;
     if (checkinOnly && balanceRead === reads.balance) cached.checkinOnly = true;
   }
   delete stored.pending;
@@ -3948,6 +4814,7 @@ async function statusDocument(options) {
   const accounts = [];
   const models = [];
   const selectionByRegion = {};
+  const revisions = selectionRevisions(settings.modelSelection);
   const preferredAccountIds = {};
   /** region -> the account `pool.acquire` would pick next, for the "next up" row. */
   const runtimeNextUpId = new Map();
@@ -3963,8 +4830,9 @@ async function statusDocument(options) {
     // them. A 1.2.3 key is translated here for the same reason: the pool serves
     // its current id, so that is the row the document has to mark.
     preferredAccountIds[region] = core.pool.resolvedPreferredId(region) || "";
-    selectionByRegion[region] = effectiveSelectionFor(region, runtimes.get(region)?.catalog);
-    if (selectionStale(region, runtimes.get(region)?.catalog)) staleSelectionRegions.push(region);
+    const catalog = runtimes.get(region)?.catalog;
+    if (selectionStale(region, catalog)) staleSelectionRegions.push(region);
+    selectionByRegion[region] = effectiveSelectionFor(region, catalog);
     // Without a target model, only account-wide cooldowns can be previewed.
     // The pool's own eligibility, not a second filter here: it already drops
     // removed, switched-off and reserve-holding accounts, and a copy of that
@@ -3975,7 +4843,7 @@ async function statusDocument(options) {
 
     for (const account of core.pool.list(region)) {
       const cooling = account.cooldownUntilMs > now;
-      const creditReserve = core.pool.creditReserve(account.id);
+      const creditReserve = core.pool.creditReserve(account);
       const modelCooldowns = Object.entries(account.modelCooldowns)
         .filter(([, until]) => until > now)
         .sort((a, b) => a[1] - b[1])
@@ -3998,16 +4866,15 @@ async function statusDocument(options) {
         // already reads as cooling, and a balance read releases it.
         ...activeHoldOf(account.id, now),
         active: runtimeNextUpId.get(region) === account.id,
-        preferred: preferredAccountIds[region] === account.id
-          || core.pool.storedIds(account.id).includes(preferredAccountIds[region]),
-        disabled: core.pool.isDisabled(account.id),
+        preferred: preferredAccountIds[region] === account.id,
+        disabled: core.pool.isDisabled(account),
         // Kept only in the pool's archive: its sign-in was overwritten when the
         // app switched accounts, so the row stays visible but is never picked.
         ...account.archived === true ? { archived: true } : {},
         // A sign-in this plugin wrote, so the row may offer to delete the file.
         // A desktop app's own sign-in is never offered that: deleting it would
         // sign the user out of the app.
-        ...core.pool.ownsSignIn(account.id) ? { own: true } : {},
+        ...core.pool.ownsSignIn(account) ? { own: true } : {},
         // The floor in force, including one stored under the 1.2.3 key.
         ...creditReserve === undefined ? {} : { creditReserve },
       };
@@ -4023,7 +4890,7 @@ async function statusDocument(options) {
       // left the row with no check-in state, and the panel renders that as "this
       // account has no check-in programme" with no claim button, over an account
       // whose daily reward is still unclaimed and still claimable.
-      if (!core.pool.isDisabled(account.id)) {
+      if (!row.disabled) {
         // A spent account keeps a full read even while cooling: that read is
         // what notices a top-up and releases the hold.
         const checkinOnly = cooling && core.pool.activeHold(account.id)?.reason !== "spent";
@@ -4034,9 +4901,8 @@ async function statusDocument(options) {
       accounts.push(row);
     }
 
-    const catalog = runtimes.get(region)?.catalog;
     if (catalog) {
-      const selection = effectiveSelectionFor(region, catalog);
+      const selection = selectionByRegion[region];
       const enabled = selection.enabledModelIds;
       const overrides = selection.overrides || {};
       for (const model of catalog.current()) {
@@ -4114,15 +4980,18 @@ async function statusDocument(options) {
     }
   }
 
+  invalidateStaleSourceCheckins();
   // Both sources report on the same shape: their own region pair, accounts,
   // account pick and published roster. The panel reads either row the same way.
   const accountRowsBySource = { trae: traeAccountRows, qoder: qoderAccountRows };
   const sourceDocument = (source) => {
     const spec = SOURCE_SPECS[source];
+    const now = Date.now();
     const accounts = accountRowsBySource[source].flatMap((row) => {
       const state = sourceAccountState(source, row.region, row.id);
       if (state === "removed") return [];
-      return [{ ...row, disabled: state === "disabled", active: row.active === true && state === "" }];
+      const usage = sourceUsageAt(source, row.usage, now);
+      return [{ ...row, usage, disabled: state === "disabled", active: row.active === true && state === "" }];
     });
     return {
       regions: spec.activeRegions(),
@@ -4130,19 +4999,20 @@ async function statusDocument(options) {
       accounts,
       removedAccounts: removedSourceAccounts(source),
       preferred: sourcePreferredMap(source),
-      gateways: Array.from(spec.gateways.values()).map((entry) => ({
-        region: entry.region,
-        port: entry.gateway.port(),
-        models: spec.declarationModels(entry.region).length,
-        portFallback: entry.portFallback,
-        preferredPort: entry.preferredPort,
-        lastError: entry.lastError,
-        // Roster and selection come from one pass, and the selection is the one
-        // the gateway really publishes rather than the raw stored value: after a
-        // catalog rename the two used to disagree, so the panel showed every
-        // model unticked while the gateway served all of them.
-        ...sourcePublishedModels(source + ":" + entry.region, entry.gateway.models(), spec.nativeOf),
-      })),
+      gateways: Array.from(spec.gateways.values(), (entry) => {
+        const key = source + ":" + entry.region;
+        const published = sourcePublishedModels(key, entry.gateway.models(), spec.nativeOf);
+        return {
+          region: entry.region,
+          port: entry.gateway.port(),
+          selectionRevision: selectionRevisionFor(key),
+          models: enabledSourceModels(published).length,
+          portFallback: entry.portFallback,
+          preferredPort: entry.preferredPort,
+          lastError: entry.lastError,
+          ...published,
+        };
+      }),
     };
   };
 
@@ -4150,7 +5020,8 @@ async function statusDocument(options) {
   // instead of showing an empty tab that can never fill.
   return {
     regions: activeRegions(),
-    sources: { workbuddy: sourceEnabled("workbuddy"), trae: sourceEnabled("trae"), qoder: sourceEnabled("qoder") },
+    sources: { workbuddy: sourceEnabled("workbuddy"), trae: sourceEnabled("trae"), qoder: sourceEnabled("qoder"), doubao: sourceEnabled("doubao") },
+    doubaoWork: doubaoWorkPanelState(),
     // Which regions the user parked, so the panel can still show them (and let
     // them be switched back on) after they leave `regions` above.
     disabledRegions: disabledRegionKeys(),
@@ -4207,6 +5078,7 @@ async function statusDocument(options) {
     accounts,
     models,
     selectionByRegion,
+    selectionRevisions: revisions,
     staleSelectionRegions,
   };
 }
@@ -4451,12 +5323,29 @@ async function sourceDoctorDetail(spec) {
         : spec.label;
       return { ok: false, detail: `enabled; no ${spec.label} sign-in found (sign in to ${apps}, then run the check again)${failures}` };
     }
+    // Found, usable and published are counted apart: an account the panel has
+    // parked or an expired sign-in is still discovered, but it cannot serve a
+    // request, so a source whose every sign-in is in that state is not healthy.
+    const now = Date.now();
     const byRegion = {};
+    const usableByRegion = {};
+    const parkedByRegion = {};
     for (const credential of found.credentials) {
       const region = spec.regionOf(credential);
       byRegion[region] = (byRegion[region] || 0) + 1;
+      const id = spec.idOf(credential);
+      if (sourceAccountProbeable(spec.source, region, id, credential, now)) {
+        usableByRegion[region] = (usableByRegion[region] || 0) + 1;
+        continue;
+      }
+      if (!parkedByRegion[region]) parkedByRegion[region] = new Set();
+      const state = sourceAccountState(spec.source, region, id);
+      if (state) parkedByRegion[region].add(state);
+      if (sourceCredentialExpired(credential, now)) parkedByRegion[region].add("expired");
     }
-    const parts = Object.entries(byRegion).map(([region, count]) => `${region}: ${count}`).join(", ");
+    const parts = regions
+      .map((region) => `${region}: found ${byRegion[region] || 0}, usable ${usableByRegion[region] || 0}`)
+      .join(", ");
     // What the provider actually publishes, after the user's tick filter: the
     // doctor has to say serving or not, never a stale "not served yet".
     const servedRegions = spec.activeRegions();
@@ -4467,8 +5356,11 @@ async function sourceDoctorDetail(spec) {
     const problems = [];
     for (const region of servedRegions) {
       const entry = spec.gateways.get(region);
-      if (entry === undefined && !byRegion[region]) {
+      if (!byRegion[region]) {
         problems.push(`${region}: no sign-in for this region`);
+      } else if (!usableByRegion[region]) {
+        const reasons = [...(parkedByRegion[region] || [])].join(", ") || "unavailable";
+        problems.push(`${region}: no usable sign-in (${reasons})`);
       } else if (entry === undefined || entry.warmSettled !== true) {
         stillReading.push(region);
       } else if (entry.lastError) {
@@ -4485,7 +5377,7 @@ async function sourceDoctorDetail(spec) {
     };
   } catch (error) {
     // Same rule as the declaration write: an fs error quotes the absolute
-    // app-data path it hit, and the report is copyable from the panel.
+    // app-data path it hit, and the report is copyable out of the panel.
     if (errorCodeOf(error) === "SOURCE_SIGNINS_CORRUPT") return { ok: false, detail: safeMessage(error) };
     return { ok: false, detail: `enabled; discovery failed (${errorCodeOf(error)})` };
   }
@@ -4498,6 +5390,7 @@ function traeDoctorDetail() {
     label: "Trae",
     unreadable: "unreadable files",
     regionOf: traeRegionOfCredential,
+    idOf: traeAccountId,
     activeRegions: activeTraeRegions,
     declarationModels: traeDeclarationModels,
     gateways: traeGateways,
@@ -4511,6 +5404,7 @@ function qoderDoctorDetail() {
     label: "Qoder",
     unreadable: "unreadable app dir(s)",
     regionOf: (credential) => credential.region,
+    idOf: qoderAccountId,
     activeRegions: activeQoderRegions,
     declarationModels: qoderDeclarationModels,
     gateways: qoderGateways,
@@ -4546,6 +5440,21 @@ async function doctorReport() {
   push("source-trae", traeDetail?.ok ?? false, traeDetail?.detail ?? "Reading sign-ins…");
   const qoderDetail = await settleWithin(qoderDoctorDetail(), left());
   push("source-qoder", qoderDetail?.ok ?? false, qoderDetail?.detail ?? "Reading sign-ins…");
+  const doubao = status.doubaoWork;
+  if (!sourceEnabled("doubao")) {
+    push("source-doubao", true, "disabled in plugin settings");
+  } else if (!doubao?.endpoint) {
+    push("source-doubao", false, DOUBAO_WORK_START_HINT);
+  } else if (!doubao.activeAccountId) {
+    push("source-doubao", false, doubao.error ? "Check Doubao Work account storage" : "Select a Doubao Work account");
+  } else if (doubao.loading) {
+    push("source-doubao", false, "Loading Doubao Work models");
+  } else if (doubao.error) {
+    push("source-doubao", false, "Check the Doubao Work account or refresh models");
+  } else {
+    const count = doubao.models;
+    push("source-doubao", count > 0, count ? "Enabled models: " + count : "Refresh and select Doubao Work models");
+  }
   const workbuddyEnabled = sourceEnabled("workbuddy");
   const regions = activeRegions();
   const now = Date.now();
@@ -4800,40 +5709,99 @@ function parseKnownModelIds(value) {
 }
 
 /**
- * Keep the stored selection of models the saving page could not display.
- *
- * A roster read can be partial: the static fallback stands until the live list
- * arrives, and a source directory can answer with fewer rows than it will carry
- * later. Saving such a page used to replace the whole selection, so every model
- * outside the snapshot lost its tick and its per-model edits. Ids the page did
- * show are authoritative - an absent override there means the user cleared it -
- * while ids it never showed keep what was stored.
+ * The enable ticks one save actually changed, or undefined for an older panel
+ * that sends the whole tick list instead. An empty map is meaningful: the page
+ * touched nothing, so every visible row keeps what the settings already hold.
  */
-function mergeSelectionForPartialRoster(selection, prior, known) {
-  if (known === undefined) return selection;
-  const priorEnabled = Array.isArray(prior.enabledModelIds) ? prior.enabledModelIds : [];
-  const carriedEnabled = priorEnabled.filter((id) => !known.has(id));
-  const priorOverrides = prior.overrides !== null && typeof prior.overrides === "object" ? prior.overrides : {};
+function parseEnabledModelEdits(value) {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const edits = Object.create(null);
+  for (const [id, enabled] of Object.entries(value)) {
+    if (id === "" || id.length > MAX_MODEL_ID_LENGTH || typeof enabled !== "boolean") return undefined;
+    edits[id] = enabled;
+  }
+  return edits;
+}
+
+// An older panel may omit the only model still enabled in the live catalog.
+function currentModelRoster(key) {
+  const [source, region] = key.split(":");
+  if (!region) {
+    const catalog = runtimes.get(key)?.catalog;
+    return selectionJudgeable(catalog) ? catalog.current() : undefined;
+  }
+  const spec = SOURCE_SPECS[source];
+  const gateway = spec.gateways.get(region)?.gateway;
+  return gateway && [...sourceModelRoster(source, gateway.models()).values()];
+}
+
+/** Check the final stored lists, including edits and rows omitted by this window. */
+function checkedSelection(merged, liveIds) {
+  const enabled = merged.enabledModelIds;
+  if (enabled?.length > MAX_STORED_MODEL_IDS || Object.keys(merged.overrides ?? {}).length > MAX_STORED_MODEL_IDS) {
+    throw panelError(`每个网关的启用列表和自定义设置各最多保存 ${MAX_STORED_MODEL_IDS} 个模型。`, "INVALID");
+  }
+  if (enabled?.length === 0 || (liveIds?.size && enabled && !enabled.some((id) => liveIds.has(id)))) {
+    throw panelError("模型设置已变化，请刷新后至少启用一个模型。", "STALE_SELECTION");
+  }
+  return merged;
+}
+
+/**
+ * Preserve settings outside the visible roster and the fields edited on it.
+ *
+ * A page only reports the fields it changed (`overrideEdits`) and the ticks it
+ * changed (`enabledEdits`), so another window's save of the same roster is not
+ * undone by this page's older snapshot. Rows the page never displayed are
+ * carried over either way.
+ */
+function mergeSelectionForPartialRoster(selection, prior, known, overrideEdits, enabledEdits, staleEnablesAll = true, liveRoster) {
+  const liveIds = liveRoster?.length ? new Set(liveRoster.map(model => model.id)) : undefined;
+  if (known === undefined) return checkedSelection(selection, liveIds);
+  const roster = enabledEdits !== undefined && liveIds ? liveIds : known;
+  const priorEnabled = prior.enabledModelIds;
   const overrides = Object.create(null);
-  for (const [id, entry] of Object.entries(priorOverrides)) {
-    if (!known.has(id)) overrides[id] = { ...entry };
-  }
-  const merged = { ...selection };
-  if (Array.isArray(selection.enabledModelIds)) {
-    const enabled = new Set([...selection.enabledModelIds, ...carriedEnabled]);
-    // An alias-only edit on a partial roster keeps following the full catalog.
-    if (prior.enabledModelIds === undefined && known.size > 0 && [...known].every((id) => enabled.has(id))) {
-      delete merged.enabledModelIds;
-    } else {
-      merged.enabledModelIds = [...enabled].slice(0, MAX_STORED_MODEL_IDS);
+  for (const [id, entry] of Object.entries(prior.overrides || {})) {
+    if (known.has(id) && overrideEdits === undefined) continue;
+    // A partial menu can hide saved levels or temporarily cap a token budget.
+    const kept = { ...entry };
+    const edited = overrideEdits?.[id];
+    if (Array.isArray(edited)) {
+      for (const field of edited) delete kept[field];
     }
+    if (Object.keys(kept).length) overrides[id] = kept;
   }
-  if (selection.overrides !== undefined) {
-    for (const [id, entry] of Object.entries(selection.overrides)) overrides[id] = entry;
+  for (const [id, entry] of Object.entries(selection.overrides || {})) {
+    overrides[id] = { ...overrides[id], ...entry };
   }
+  // A field-only save must not turn the all-enabled fallback into saved ticks.
+  const keepEnabled = staleEnablesAll && enabledEdits !== undefined && Object.keys(enabledEdits).length === 0;
+  const merged = { ...(keepEnabled ? prior : selection) };
   if (Object.keys(overrides).length > 0) merged.overrides = overrides;
   else delete merged.overrides;
-  return merged;
+  if (keepEnabled) return checkedSelection(merged);
+
+  if (Array.isArray(selection.enabledModelIds) || enabledEdits !== undefined) {
+    const enabled = new Set();
+    if (enabledEdits !== undefined) {
+      const current = effectiveEnabledIds(priorEnabled, roster, staleEnablesAll);
+      for (const id of roster) {
+        const edit = known.has(id) ? enabledEdits[id] : undefined;
+        if (edit ?? current?.has(id) ?? true) enabled.add(id);
+      }
+    } else {
+      for (const id of selection.enabledModelIds) enabled.add(id);
+    }
+    for (const id of priorEnabled ?? []) if (!roster.has(id)) enabled.add(id);
+    // An edit with every visible model still checked keeps following the full catalog.
+    if (priorEnabled === undefined && roster.size > 0 && [...roster].every((id) => enabled.has(id))) {
+      delete merged.enabledModelIds;
+    } else {
+      merged.enabledModelIds = [...enabled];
+    }
+  }
+  return checkedSelection(merged, liveIds);
 }
 
 /**
@@ -4849,18 +5817,10 @@ function parseSelection(body) {
   const enabled = body.enabledModelIds;
   if (enabled !== undefined) {
     if (!Array.isArray(enabled)) return undefined;
-    const ids = [];
-    for (const entry of enabled) {
-      if (typeof entry !== "string" || entry === "") return undefined;
-      // The declaration caps an id at 256 characters, so a longer one can only
-      // be junk: storing it would write an unroutable name into settings.json.
-      if (entry.length > MAX_MODEL_ID_LENGTH) return undefined;
-      ids.push(entry);
+    for (const id of enabled) {
+      if (typeof id !== "string" || id === "" || id.length > MAX_MODEL_ID_LENGTH) return undefined;
     }
-    // The payload is untrusted and this list is written to settings.json, so it
-    // is capped: a gateway publishes at most MAX_MODELS rows, and an id beyond
-    // the cap can only be a stale name the roster no longer carries.
-    out.enabledModelIds = ids.slice(0, MAX_STORED_MODEL_IDS);
+    out.enabledModelIds = [...new Set(enabled)];
   }
   const overrides = body.overrides;
   if (overrides !== undefined) {
@@ -4869,23 +5829,13 @@ function parseSelection(body) {
     // prototype instead of the entry, so that id reported a successful save and
     // stored nothing.
     const map = Object.create(null);
-    let stored = 0;
     for (const [id, raw] of Object.entries(overrides)) {
-      if (id === "") return undefined;
-      // The same bounds the id list above takes: this map is written to
-      // settings.json too, and neither a long key nor a long list of them can
-      // match a model the roster carries. Counted as entries are stored rather
-      // than by rebuilding the key list on every iteration.
-      if (id.length > MAX_MODEL_ID_LENGTH) return undefined;
-      if (stored >= MAX_STORED_MODEL_IDS) return undefined;
+      if (id === "" || id.length > MAX_MODEL_ID_LENGTH) return undefined;
       const parsed = parseOverride(raw);
       if (parsed === undefined) return undefined;
       // A field left at its catalog value is stored as absent, so the settings
       // file records only what the user actually changed.
-      if (Object.keys(parsed).length > 0) {
-        map[id] = parsed;
-        stored += 1;
-      }
+      if (Object.keys(parsed).length > 0) map[id] = parsed;
     }
     out.overrides = map;
   }
@@ -4944,8 +5894,208 @@ async function onPanelInvoke(channel, payload) {
   }
 }
 
+async function selectDoubaoWorkAccount(accountId, modelId) {
+  if (!sourceEnabled("doubao")) throw panelError("Doubao Work source is disabled", "STOPPED");
+  const request = ++doubaoSelectionRequest;
+  const gateway = doubaoWorkGateway ?? await startDoubaoWorkGateway(loadGeneration);
+  if (!gateway) throw panelError("Doubao Work gateway is unavailable", "STOPPED");
+  const automatic = accountId === "";
+  const target = automatic
+    ? selectedDoubaoWorkAccount() ?? doubaoWorkAccountState?.accounts[0]
+    : doubaoWorkAccountState?.accounts.find(row => row.id === accountId);
+  if (!target) throw panelError("Doubao Work account was not found", "NOT_FOUND");
+
+  const keepModel = !automatic && !!modelId;
+  let catalog = doubaoWorkCatalogFor(gateway.models(), target);
+  if (keepModel && !catalog.some(model => model.id === modelId)) {
+    // The host ends a composer call after two seconds. A late catalog may be cached, but the click expires.
+    const loading = gateway.restoreModels(target.session, AbortSignal.timeout(REFRESH_PASS_BUDGET_MS));
+    catalog = await settleWithin(loading, COMPOSER_REFRESH_BUDGET_MS);
+    if (!catalog) throw panelError("正在加载该账号的模型，请稍后再次点击切换。", "TIMEOUT");
+  }
+  if (automatic && modelId) {
+    // Only accounts before the first enabled copy can displace this model.
+    const deadline = Date.now() + COMPOSER_REFRESH_BUDGET_MS;
+    for (const { session } of doubaoWorkAccountState.accounts) {
+      if (session === target.session) break;
+      // Catalog callbacks replace the rows, but keep the session identities.
+      const current = () => doubaoWorkAccountState.accounts.find(row => row.session === session);
+      let row = current();
+      if (!row) continue;
+      if (!row.modelCatalog?.length || doubaoCatalogRequests.has(session)) {
+        if (gatewaySelectionFor(DOUBAO_WORK_SOURCE + ":" + row.id).enabledModelIds?.length === 0) continue;
+        const left = deadline - Date.now();
+        if (left <= 0 || !await settleWithin(readDoubaoAccountCatalog(gateway, row).then(() => true), left)) {
+          throw panelError("正在加载豆包模型目录，请稍后再次点击切换。", "TIMEOUT");
+        }
+        if (request !== doubaoSelectionRequest || gateway !== doubaoWorkGateway) break;
+        row = current();
+        if (!row) continue;
+        if (!row.modelCatalog?.length) throw panelError("豆包模型目录加载失败，请刷新后重试。", "STALE_SELECTION");
+      }
+      if (enabledDoubaoAccountModels(row.modelCatalog, row).some(model => model.id === modelId)) break;
+    }
+  }
+  if (request !== doubaoSelectionRequest) throw panelError("已选择其他账号。", "STOPPED");
+  const next = copyDoubaoAccountState();
+  const account = next?.accounts.find(row => row.session === target.session);
+  if (!account || gateway !== doubaoWorkGateway) throw panelError("豆包工作账号已变化，请重新选择。", "STOPPED");
+  if (keepModel) {
+    if (!catalog.some(model => model.id === modelId)) throw panelError("该豆包账号的模型目录中没有当前模型。", "NOT_FOUND");
+    account.modelCatalog = catalog;
+    const selection = gatewaySelectionFor(DOUBAO_WORK_SOURCE + ":" + account.id);
+    const ids = selection.enabledModelIds;
+    if (ids && !ids.includes(modelId)) selection.enabledModelIds = [...ids, modelId];
+    const { roster } = doubaoWorkAccountModels(catalog, account);
+    if (!enabledSourceModels({ roster, selection }).some(model => model.id === modelId)) {
+      throw panelError("该账号无法启用当前模型，请在模型页调整选择。", "INVALID");
+    }
+    account.selection = selection;
+    account.selectionRevision = doubaoSelectionRevision(account) + 1;
+  }
+  if (automatic && modelId) {
+    const previous = doubaoWorkAccountState;
+    try {
+      next.automatic = true;
+      doubaoWorkAccountState = next;
+      if (!doubaoWorkModelLimits(gateway.models()).has(modelId)) {
+        throw panelError(`当前豆包模型超出自动模式的 ${MAX_MODELS} 项发布上限，请先在模型页调整选择。`, "INVALID");
+      }
+    } finally {
+      doubaoWorkAccountState = previous;
+    }
+  }
+  const changed = next.activeAccountId !== account.id;
+  next.activeAccountId = account.id;
+  if (automatic) next.automatic = true;
+  else delete next.automatic;
+  try { saveDoubaoAccounts(doubaoWorkAccountDirectory, next); }
+  catch (error) { throw panelError(safeMessage(error), "SAVE_FAILED"); }
+  doubaoWorkAccountState = next;
+  if (changed) gateway.setSession(account.session, keepModel ? catalog : undefined);
+  const declaration = syncDeclaration();
+  if (automatic || (gateway.models().length === 0 && !gateway.modelsLoading())) void restoreDoubaoModels(gateway, loadGeneration);
+  return declaration;
+}
+
 async function handlePanelInvoke(channel, payload) {
   switch (channel) {
+    case "xd.doubaoWorkStatus": {
+      if (!sourceEnabled("doubao")) return { enabled: false, error: "", models: 0 };
+      let gateway;
+      try { gateway = await startDoubaoWorkGateway(loadGeneration); }
+      catch (error) { return { ...doubaoWorkPanelState(), error: safeMessage(error) }; }
+      if (!gateway) return { ...doubaoWorkPanelState(), error: "Doubao Work gateway is unavailable." };
+      return doubaoWorkPanelState();
+    }
+
+    case "xd.doubaoWorkLoginStart": {
+      if (!sourceEnabled("doubao")) throw panelError("Doubao Work is switched off in plugin settings", "STOPPED");
+      await startDoubaoWorkGateway(loadGeneration);
+      if (!doubaoWorkLogin) throw panelError("Doubao Work login is unavailable", "STOPPED");
+      return { login: await doubaoWorkLogin.start() };
+    }
+
+    case "xd.doubaoWorkLoginCancel": {
+      return { login: await doubaoWorkLogin?.cancel() || { state: "idle", message: "" } };
+    }
+
+    case "xd.doubaoWorkRefreshModels": {
+      if (!sourceEnabled("doubao")) throw panelError("Doubao Work is switched off in plugin settings", "STOPPED");
+      let gateway;
+      try { gateway = await startDoubaoWorkGateway(loadGeneration); }
+      catch (error) { throw panelError(safeMessage(error), "UPSTREAM"); }
+      if (!gateway) throw panelError("Doubao Work gateway is unavailable", "STOPPED");
+      if (doubaoModelsLoading()) return { doubaoWork: doubaoWorkPanelState() };
+      try {
+        await loadDoubaoModels(gateway, loadGeneration, true);
+        if (gateway !== doubaoWorkGateway) return { doubaoWork: doubaoWorkPanelState() };
+        const declaration = publishDoubaoWorkModels();
+        return { doubaoWork: { ...doubaoWorkPanelState(), declaration } };
+      } catch (error) {
+        throw panelError(doubaoCatalogMessage(error), "UPSTREAM");
+      }
+    }
+
+    case "xd.doubaoWorkRefreshQuota": {
+      if (!sourceEnabled("doubao")) throw panelError("Doubao Work is switched off in plugin settings", "STOPPED");
+      const accountId = payload?.accountId;
+      const account = doubaoWorkAccountState?.accounts.find((row) => row.id === accountId);
+      if (!account) throw panelError("Doubao Work account was not found", "NOT_FOUND");
+      const gateway = await startDoubaoWorkGateway(loadGeneration);
+      if (!gateway) throw panelError("Doubao Work gateway is unavailable", "STOPPED");
+      const day = zonedDay();
+      let reading;
+      try { reading = await readDoubaoQuota(gateway, account, sourceAccess.signal, true); }
+      catch (error) { throw panelError(safeMessage(error), "UPSTREAM"); }
+      const updated = reading ? saveDoubaoAccountUpdate(account, (saved) => {
+        saved.quota = reading.quota;
+        if (day === zonedDay()) updateDailyCheckin(saved, reading.daily, day);
+      }) : doubaoWorkAccountState?.accounts.some(row => row.id === accountId && row.session === account.session);
+      if (!updated) throw panelError("Doubao Work account changed during refresh", "ACCOUNT_CHANGED");
+      const refreshed = doubaoWorkPanelRow(accountId);
+      return { doubaoWork: { accounts: refreshed ? [refreshed] : [] } };
+    }
+
+    case "xd.doubaoWorkCheckin": {
+      if (!sourceEnabled("doubao")) throw panelError("Doubao Work is switched off in plugin settings", "STOPPED");
+      const accountId = payload?.accountId;
+      const account = doubaoWorkAccountState?.accounts.find((row) => row.id === accountId);
+      if (!account) throw panelError("Doubao Work account was not found", "NOT_FOUND");
+      if (doubaoWorkCheckins.has(accountId)) throw panelError("签到正在执行，请稍候。", "BUSY");
+      void performDoubaoWorkCheckin(account, payload.reviewOnly).catch((error) => {
+        log("warn", "[doubao] check-in failed: " + safeMessage(error));
+      });
+      return { doubaoWork: doubaoWorkPanelState() };
+    }
+
+    case "xd.doubaoWorkSelectAccount": {
+      const declaration = await selectDoubaoWorkAccount(payload?.accountId);
+      return { doubaoWork: { ...doubaoWorkPanelState(), declaration } };
+    }
+
+    case "xd.doubaoWorkDeleteAccount": {
+      const accountId = payload?.accountId;
+      if (typeof accountId !== "string" || !doubaoWorkAccountState) throw panelError("accountId is required", "INVALID");
+      const session = doubaoWorkAccountState.accounts.find((row) => row.id === accountId)?.session;
+      if (!session) throw panelError("Doubao Work account was not found", "NOT_FOUND");
+      const gateway = doubaoWorkGateway;
+      if (!gateway && (sourceGatewayStarts.has(DOUBAO_WORK_KEY) || sourceGatewayStops.has(DOUBAO_WORK_KEY))) {
+        throw panelError("豆包工作账号正在更新，请稍后重试。", "BUSY");
+      }
+      let nextAccount;
+      const saveAccounts = () => {
+        const state = doubaoWorkAccountState;
+        if (gateway !== doubaoWorkGateway || !state?.accounts.some(row => row.id === accountId && row.session === session)) {
+          throw panelError("Doubao Work account changed during deletion", "ACCOUNT_CHANGED");
+        }
+        const accounts = state.accounts.filter(row => row.id !== accountId);
+        const next = { ...state, accounts };
+        if (state.activeAccountId === accountId) {
+          next.activeAccountId = state.automatic ? accounts[0]?.id ?? null : null;
+        }
+        saveDoubaoAccounts(doubaoWorkAccountDirectory, next);
+        doubaoWorkAccountState = next;
+        if (state.activeAccountId === accountId) {
+          nextAccount = selectedDoubaoWorkAccount();
+          gateway?.setSession(nextAccount?.session);
+        }
+      };
+      try {
+        if (gateway) await gateway.forgetConversationAccount(session.userId, saveAccounts);
+        else {
+          const conversations = new DoubaoConversationStore(doubaoWorkAccountDirectory, { warn: (message) => log("warn", message) });
+          await trackSourceWork(DOUBAO_WORK_KEY, conversations.forgetAccount(session.userId, saveAccounts));
+        }
+      } catch (error) {
+        if (error.code === "ACCOUNT_CHANGED") throw error;
+        throw panelError(safeMessage(error), "SAVE_FAILED");
+      }
+      if (gateway && gateway === doubaoWorkGateway && nextAccount) void restoreDoubaoModels(gateway, loadGeneration);
+      const deletionDeclaration = syncDeclaration();
+      return { doubaoWork: { ...doubaoWorkPanelState(), declaration: deletionDeclaration } };
+    }
+
     /**
      * Opening the panel.
      *
@@ -5052,6 +6202,8 @@ async function handlePanelInvoke(channel, payload) {
       if (!stillLoaded(generation)) return stale();
       await settleWithin(reconcileQoderGateways(), left());
       if (!stillLoaded(generation)) return stale();
+      await settleWithin(reconcileDoubaoWorkGateway(), left());
+      if (!stillLoaded(generation)) return stale();
       await settleWithin(Promise.all([...Array.from(traeGateways.values()), ...Array.from(qoderGateways.values())]
         .map((entry) => warmSourceDirectory(entry, undefined, true))), left());
       if (!stillLoaded(generation)) return stale();
@@ -5145,25 +6297,66 @@ async function handlePanelInvoke(channel, payload) {
       // Gateway keys: "cn"/"global" are the WorkBuddy pool's two, the rest are
       // one per Trae/Qoder region. The WorkBuddy keys keep their old spelling
       // so a settings file written by an earlier version still resolves.
-      const requested = typeof payload?.gateway === "string" ? payload.gateway
+      let requested = typeof payload?.gateway === "string" ? payload.gateway
         : typeof payload?.region === "string" ? payload.region : "";
-      if (!/^(cn|global|trae:cn|trae:ai|qoder:cn|qoder:global)$/.test(requested)) {
+      if (requested === "doubao-work") {
+        const accountId = typeof payload?.accountId === "string" ? payload.accountId : selectedDoubaoWorkAccount()?.id;
+        requested = "doubao-work:" + accountId;
+      }
+      const doubao = requested.startsWith("doubao-work:");
+      const activeDoubaoAccount = doubao && selectedDoubaoWorkAccount();
+      if (doubao && (!activeDoubaoAccount || requested !== "doubao-work:" + activeDoubaoAccount.id)) {
+        throw panelError("豆包账号已变化，请重新打开模型列表后保存。", "ACCOUNT_CHANGED");
+      }
+      if (!doubao && !/^(cn|global|trae:cn|trae:ai|qoder:cn|qoder:global)$/.test(requested)) {
         throw panelError("unknown gateway", "INVALID");
       }
       const selection = parseSelection(payload?.selection);
       if (selection === undefined) throw panelError("invalid selection payload", "INVALID");
       const known = parseKnownModelIds(payload?.knownModelIds);
+      const enabledEdits = parseEnabledModelEdits(payload?.enabledEdits);
+      if (payload?.enabledEdits !== undefined && enabledEdits === undefined) throw panelError("enabledEdits is invalid", "INVALID");
+      const expectedSelectionRevision = parseSelectionRevision(payload?.expectedRevision);
+      if (expectedSelectionRevision === -1) throw panelError("expectedRevision is invalid", "INVALID");
+      if (doubao) {
+        const catalog = doubaoWorkCatalogFor(doubaoWorkGateway?.models() || [], activeDoubaoAccount);
+        const expectedRevision = parseSelectionRevision(payload?.modelRevision);
+        if (expectedRevision === -1) throw panelError("modelRevision is invalid", "INVALID");
+        const currentRevision = doubaoSelectionRevision(activeDoubaoAccount);
+        if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
+          throw panelError("豆包模型设置已在另一窗口变化，请刷新后重试。", "STALE_SELECTION");
+        }
+        const roster = catalog.map((model) => ({ id: String(model.id || "").trim() })).filter(model => model.id);
+        if (!roster.length) throw panelError("豆包模型目录为空，请刷新后重试。", "STALE_SELECTION");
+        const next = mergeSelectionForPartialRoster(
+          selection, gatewaySelectionFor(requested), known, payload.overrideEdits, enabledEdits, false, roster,
+        );
+        saveDoubaoAccountUpdate(activeDoubaoAccount, (account) => {
+          account.selection = next;
+          account.selectionRevision = currentRevision + 1;
+        });
+        const declaration = syncDeclaration();
+        return { ...await statusDocument({ allowNetwork: false }), declaration };
+      }
       const stored = await mutateSettings("modelSelection", (current) => {
         const all = { ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}) };
-        all[requested] = mergeSelectionForPartialRoster(selection, normalizeSelection(all[requested]), known);
+        const revisions = selectionRevisions(all);
+        if (expectedSelectionRevision !== undefined && expectedSelectionRevision !== (revisions[requested] ?? 0)) {
+          throw panelError("模型设置已在另一窗口变化，请刷新后重试。", "STALE_SELECTION");
+        }
+        all[requested] = mergeSelectionForPartialRoster(
+          selection, normalizeSelection(all[requested]), known, payload.overrideEdits, enabledEdits, true, currentModelRoster(requested),
+        );
+        revisions[requested] = (revisions[requested] ?? 0) + 1;
+        all[SELECTION_REVISIONS_KEY] = revisions;
         return all;
       });
       if (stored !== true) {
         throw panelError("the selection could not be written to the plugin settings file", "SAVE_FAILED");
       }
       if (requested === "cn" || requested === "global") applyEffectiveSelection(requested);
-      syncDeclaration();
-      return await statusDocument({ allowNetwork: false });
+      const declaration = syncDeclaration();
+      return { ...await statusDocument({ allowNetwork: false }), declaration };
     }
 
     case "xd.preferAccount": {
@@ -5175,16 +6368,7 @@ async function handlePanelInvoke(channel, payload) {
       if (accountId !== "" && !core.pool.list(region).some((account) => account.id === accountId)) {
         throw panelError("account does not belong to this region", "NOT_FOUND");
       }
-      const stored = await mutateSettings("preferredAccountIds", (current) => {
-        const next = {};
-        for (const key of REGIONS) {
-          const held = current && typeof current === "object" && !Array.isArray(current) ? current[key] : undefined;
-          if (typeof held === "string" && held !== "") next[key] = held;
-        }
-        if (accountId === "") delete next[region];
-        else next[region] = accountId;
-        return next;
-      });
+      const stored = await savePreferredAccount(region, accountId);
       if (stored !== true) throw panelError("the account choice could not be saved", "SAVE_FAILED");
       core.pool.prefer(accountId || undefined, region);
       return await statusDocument({ allowNetwork: false });
@@ -5259,48 +6443,22 @@ async function handlePanelInvoke(channel, payload) {
         return await statusDocument({ allowNetwork: false });
       }
 
-      const written = await mutateSettings("disabledAccountIds", (current) => {
-        const known = Array.isArray(current) ? current.filter((id) => typeof id === "string") : [];
-        const next = known.filter((id) => !ids.includes(id));
-        if (state === "disabled") next.push(accountId);
-        return next;
+      const written = await mutateSettingsPatch(() => {
+        const disabled = disabledAccountIds().filter((id) => !ids.includes(id));
+        const removed = removedAccounts().filter((entry) => !ids.includes(entry.id));
+        if (state === "disabled") disabled.push(accountId);
+        if (state === "removed") removed.push({ id: accountId, label: account?.label ?? stored.label, region });
+        const patch = { disabledAccountIds: disabled, removedAccounts: removed };
+        if ((state === "disabled" || state === "removed") && ids.includes(preferredAccountId(region))) {
+          patch.preferredAccountIds = { ...settings.preferredAccountIds };
+          delete patch.preferredAccountIds[region];
+        }
+        return patch;
       });
       if (written !== true) throw panelError("the account setting could not be saved", "SAVE_FAILED");
-      const recorded = await mutateSettings("removedAccounts", (current) => {
-        const known = Array.isArray(current)
-          ? current.filter((entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry))
-          : [];
-        const next = known.filter((entry) => !ids.includes(entry.id));
-        if (state === "removed") {
-          next.push({
-            id: accountId,
-            label: account === undefined ? stored.label : account.label,
-            region,
-          });
-        }
-        return next;
-      });
-      if (recorded !== true) throw panelError("the account setting could not be saved", "SAVE_FAILED");
-      const disabled = disabledAccountIds();
-      const removed = removedAccounts();
-      core.pool.applyConfig({ disabledAccountIds: disabled });
-      core.pool.applyRemoved(removed.map((entry) => entry.id));
-      // An account that is switched off or gone must not stay the preferred
-      // one: the pool would keep asking for an id it cannot hand out.
-      if (accountId !== "" && ids.includes(preferredAccountId(region)) && state !== "enabled" && state !== "restored") {
-        // Inside the write queue, like the two writes above: this dictionary is
-        // read and written whole, and a whole-dictionary write computed from a
-        // snapshot taken before the queue used to drop a choice another action
-        // had saved in between.
-        const cleared = await mutateSettings("preferredAccountIds", (current) => {
-          if (!ids.includes(current?.[region])) return;
-          const next = { ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}) };
-          delete next[region];
-          return next;
-        });
-        if (cleared !== true) log("warn", "could not clear the preferred account for " + region);
-        core.pool.prefer(preferredAccountId(region), region);
-      }
+      core.pool.applyConfig({ disabledAccountIds: disabledAccountIds() });
+      core.pool.applyRemoved(removedAccounts().map((entry) => entry.id));
+      core.pool.prefer(preferredAccountId(region), region);
       // The read describes the accounts that were collectable when it ran. An
       // account switched off or removed since then is not part of the next read,
       // so the rows in hand no longer describe this pool.
@@ -5345,8 +6503,8 @@ async function handlePanelInvoke(channel, payload) {
       // A name no worker answers would otherwise run a pass that collected
       // nothing and then record it as the last run: the panel would show an
       // all-zero log row for a button nobody pressed.
-      if (!["", "workbuddy", "trae"].includes(source)) {
-        throw panelError("source must be workbuddy or trae", "INVALID");
+      if (!["", "workbuddy", "trae", "doubao"].includes(source)) {
+        throw panelError("source must be workbuddy, trae or doubao", "INVALID");
       }
       // One pass, one implementation: this channel only narrows it to one source
       // and reshapes the answer. A second copy of the fan-out here had already
@@ -5416,43 +6574,35 @@ async function handlePanelInvoke(channel, payload) {
         || !["enabled", "disabled", "removed", "restored"].includes(state)) {
         throw panelError("source, region, accountId and a known state are required", "INVALID");
       }
-      const rows = source === "trae" ? traeAccountRows : qoderAccountRows;
-      const account = rows.find((row) => row.id === accountId && row.region === region);
       const key = accountStateKey(source, region, accountId);
-      const currentState = sourceAccountStates()[key];
-      if (state === "restored" ? currentState?.state !== "removed" : account === undefined) {
-        throw panelError("source account was not found", "NOT_FOUND");
-      }
-      const written = await mutateSettings("sourceAccountStates", (current) => {
-        const next = current !== null && typeof current === "object" && !Array.isArray(current) ? { ...current } : {};
-        if (state === "disabled" || state === "removed") {
-          next[key] = {
-            source,
-            region,
-            id: accountId,
-            state,
-            ...state === "removed" ? { label: account.label } : {},
-          };
-        } else {
-          if (next[key] === undefined) return undefined;
-          delete next[key];
+      const written = await mutateSettingsPatch(() => {
+        const states = { ...sourceAccountStates() };
+        const current = states[key]?.state;
+        const rows = source === "trae" ? traeAccountRows : qoderAccountRows;
+        const account = rows.find((row) => row.id === accountId && row.region === region);
+        const listed = account !== undefined && current !== "removed";
+        const allowed = state === "restored" ? current === "removed"
+          : listed && (state !== "enabled" || current === "disabled");
+        if (!allowed) throw panelError("source account was not found", "NOT_FOUND");
+
+        const patch = { sourceAccountStates: states };
+        if (state === "enabled" || state === "restored") {
+          delete states[key];
+          return patch;
         }
-        return next;
-      });
-      if (written !== true) throw panelError("the account setting could not be saved", "SAVE_FAILED");
-      if ((state === "disabled" || state === "removed") && account !== undefined) {
+        states[key] = {
+          source, region, id: accountId, state,
+          ...(state === "removed" ? { label: account.label ?? accountId } : {}),
+        };
         const preferenceKey = sourceRegionKey(source, region);
         const preference = settings.preferredSourceAccounts?.[preferenceKey];
-        if (preference?.id === accountId || preference === account.label) {
-          const cleared = await mutateSettings("preferredSourceAccounts", (current) => {
-            if (current?.[preferenceKey]?.id !== accountId && current?.[preferenceKey] !== account.label) return undefined;
-            const next = { ...current };
-            delete next[preferenceKey];
-            return next;
-          });
-          if (cleared !== true) throw panelError("the preferred account could not be cleared", "SAVE_FAILED");
+        if (preference?.id === accountId || (typeof preference === "string" && preference === account.label)) {
+          patch.preferredSourceAccounts = { ...settings.preferredSourceAccounts };
+          delete patch.preferredSourceAccounts[preferenceKey];
         }
-      }
+        return patch;
+      });
+      if (written !== true) throw panelError("the account setting could not be saved", "SAVE_FAILED");
       return await statusDocument({ allowNetwork: false });
     }
 
@@ -5475,12 +6625,7 @@ async function handlePanelInvoke(channel, payload) {
       if (typeof accountId !== "string" || !sourceAccountMayBePreferred(source, region, accountId)) {
         throw panelError("that account is not available for this source", "INVALID");
       }
-      const stored = await mutateSettings("preferredSourceAccounts", (current) => {
-        const next = { ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}) };
-        if (accountId === "") delete next[sourceRegionKey(source, region)];
-        else next[sourceRegionKey(source, region)] = { id: accountId };
-        return next;
-      });
+      const stored = await savePreferredSourceAccount(source, region, accountId);
       if (stored !== true) throw panelError("the account choice could not be saved", "SAVE_FAILED");
       return await statusDocument({ allowNetwork: false });
     }
@@ -5496,14 +6641,15 @@ async function handlePanelInvoke(channel, payload) {
     }
 
     /**
-     * The usage mode of one Trae/Qoder source. WorkBuddy's own mode is handled
+     * The usage mode of one source. WorkBuddy's own mode is handled
      * above by the pool; a source gateway has no pool, it reads an ordered
      * credential list per request, so the mode is only a setting here.
      */
     case "xd.sourceDistribution": {
       const source = typeof payload?.source === "string" ? payload.source : "";
-      if (source !== "trae" && source !== "qoder") throw panelError("source must be trae or qoder", "INVALID");
+      if (!["trae", "qoder", DOUBAO_WORK_SOURCE].includes(source)) throw panelError("source must be trae, qoder or doubao-work", "INVALID");
       const mode = SOURCE_DISTRIBUTIONS.includes(payload?.distribution) ? payload.distribution : "priority";
+      requireSettingsForEdit();
       const stored = await mutateSettings("sourceDistributions", (current) => {
         const next = { ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}) };
         next[source] = mode;
@@ -5515,20 +6661,24 @@ async function handlePanelInvoke(channel, payload) {
       return await statusDocument({ allowNetwork: false });
     }
 
-    /** Switch the daily automatic check-in on or off, and set its hours. */
+    /** Apply only the field edited in this panel, using the latest saved settings. */
     case "xd.setAutoCheckin": {
-      const hours = normaliseCheckinHours(Array.isArray(payload?.hours) ? payload.hours : []);
-      const perAccountDevice = typeof payload?.perAccountDevice === "boolean"
-        ? payload.perAccountDevice : traePerAccountCheckinDevice();
-      const modeChanged = traePerAccountCheckinDevice() !== perAccountDevice;
-      if (modeChanged && checkinPassRunning) {
-        throw panelError("the check-in mode cannot change during a check-in pass", "BUSY");
+      const keys = Object.keys(payload ?? {});
+      const [key] = keys;
+      const valid = key === "hours" ? Array.isArray(payload.hours)
+        : (key === "enabled" || key === "perAccountDevice") && typeof payload[key] === "boolean";
+      if (keys.length !== 1 || !valid) {
+        throw panelError("edit one automatic check-in setting at a time", "INVALID");
       }
-      const stored = await saveSettings({ autoCheckin: {
-        enabled: payload?.enabled === true,
-        hours,
-        perAccountDevice,
-      } });
+      requireSettingsForEdit();
+      let modeChanged = false;
+      const stored = await mutateSettings("autoCheckin", (current) => {
+        modeChanged = key === "perAccountDevice" && (current?.perAccountDevice === true) !== payload.perAccountDevice;
+        if (modeChanged && checkinPassRunning) {
+          throw panelError("the check-in mode cannot change during a check-in pass", "BUSY");
+        }
+        return { ...current, [key]: key === "hours" ? normaliseCheckinHours(payload.hours) : payload[key] };
+      });
       if (stored !== true) {
         throw panelError("the automatic check-in setting could not be written to the plugin settings file", "SAVE_FAILED");
       }
@@ -5604,6 +6754,7 @@ async function handlePanelInvoke(channel, payload) {
       const known = source === "trae" ? TRAE_REGIONS : source === "qoder" ? QODER_REGIONS : source === "workbuddy" ? REGIONS : undefined;
       if (known === undefined || !known.includes(region)) throw panelError("unknown source region", "INVALID");
       const key = sourceRegionKey(source, region);
+      requireSettingsForEdit();
       const stored = await mutateSettings("disabledRegions", (current) => {
         const known = Array.isArray(current) ? current.filter((entry) => typeof entry === "string") : [];
         const parked = known.filter((entry) => entry !== key);
@@ -5956,18 +7107,6 @@ async function handlePanelInvoke(channel, payload) {
 
 // ---------------------------------------------------------------- lifecycle
 
-/**
- * One check-in worker, isolated from the others in the same fan-out.
- *
- * The fan-out is a `Promise.all`, so a worker that threw took the whole pass
- * with it - the WorkBuddy counts already computed included. Each worker now
- * answers its own empty result and logs, and the pass reports what the rest did.
- *
- * The empty result carries the failure: a source that threw answered "0
- * collected, 0 skipped, 0 failed", which is the same answer a source with
- * nothing owed gives, so the panel's "last run" line could not tell a broken
- * read from a finished day. `failed: 1` plus the reason is what separates them.
- */
 function isolatedCheckinWorker(work, fallback, name) {
   return work.catch((error) => {
     const reason = safeMessage(error);
@@ -5994,150 +7133,86 @@ function checkinPause(ms, explicitSignal) {
   });
 }
 
-/**
- * Run one check-in pass and record it in `autoCheckinLast`.
- *
- * All three entry points — the scheduled tick, the host command and the panel's
- * "run now" — come through here, so the re-entry guard lives in one place. In
- * the panel channel alone it would miss the tick and the host command, which can
- * start a second pass alongside a manual one: no double claiming, because every
- * step reads `todayCheckedIn` before it writes, but the log would then describe
- * whichever pass finished last rather than what the user asked for.
- *
- * `manual` marks a pass the user started, so the panel's status line can say so.
- */
 async function runCheckinPass(options) {
+  if (checkinPassRunning) return { running: true };
+  if (serviceStopped) return { stale: true };
+  if (growthPassRunning) return { running: true };
+
   const manual = options?.manual === true;
-  // One source's half of the pass, as the per-source strip in the panel asks for
-  // it. An empty string is every source.
   const only = typeof options?.only === "string" ? options.only : "";
   const enabled = {
     workbuddy: activeRegions().includes("cn"),
     trae: activeTraeRegions().includes("cn"),
+    doubao: doubaoCheckinAvailable(),
   };
   const want = (name) => enabled[name] && (only === "" || only === name);
   const withGrowth = only === "" && want("workbuddy");
-  // The activation this pass belongs to: a reload while it runs must leave it
-  // writing nothing, because the maps and flag it would write belong to the
-  // load that just took over.
   const generation = loadGeneration;
-  if (checkinPassRunning) return { running: true };
-  // A pass that starts after the service stopped would run its whole fan-out
-  // against gateways that are already closed. The stop retires the pass that
-  // was in flight; this is the guard for the ones still to come.
-  if (serviceStopped) return { stale: true };
-  // A growth run owns the abort signal and the accounts; a scheduled or command
-  // pass starting now would truncate it mid-account and record the partial counts
-  // as a finished run.
-  if (growthPassRunning) return { running: true };
   checkinPassRunning = true;
-  // The pass that owns the running flag. A newer pass takes it, so an older one
-  // finishing afterwards leaves the newer pass guarded; an older one finishing
-  // with nothing newer behind it still clears the flag, which is what keeps a
-  // pass that outlived its activation from locking every entry for good.
+  // After a reload only the owner of the running flag may release it.
   const token = ++checkinPassToken;
-  // A pass that starts after the service stopped runs with a fresh flag: the
-  // stop retired the pass that was running then, not the ones still to come.
-  // Without this re-arm every entry that comes through here - the tick, the
-  // command, "run now" - breaks out of its account loops at once and reports a
-  // silent "0 collected" while marking the day's slot as spent.
   checkinAbort.abort();
   checkinAbort = new AbortController();
   checkinScope.enterWith(checkinAbort.signal);
-  // A scheduled tick hands in the slot it already decided was due. A hand-started
-  // pass must consult the slots already recorded: ignoring them always named the
-  // earliest hour of the day, so an evening "run now" re-marked the morning and
-  // left the evening slot for the next tick, which ran the whole pass again.
-  const zoned = zonedDayHour(new Date());
-  const slot = typeof options?.slot === "string" && options.slot !== ""
-    ? options.slot
-    : dueCheckinSlot(new Date(), checkinHours(), autoCheckinSlots)
-      ?? checkinSlotId(zoned.day, zoned.hour);
-  const started = { slot, claimed: 0, pending: true, workbuddy: want("workbuddy"), at: new Date().toISOString(), ...manual ? { manual: true } : {} };
+
+  const now = new Date();
+  let slot = options?.slot;
+  if (typeof slot !== "string" || slot === "") {
+    slot = dueCheckinSlot(now, checkinHours(), autoCheckinSlots);
+    if (!slot) {
+      const { day, hour } = zonedDayHour(now);
+      slot = checkinSlotId(day, hour);
+    }
+  }
+  const started = { slot, claimed: 0, pending: true, workbuddy: want("workbuddy"), at: now.toISOString(), ...manual ? { manual: true } : {} };
   autoCheckinLast = started;
-  // Recorded up front, not after the pass: a pass that runs long must not be
-  // started again by the next tick. A manual run spends the hour that is due
-  // now — pressing "run now" at 09:10 is that morning's pass, and at 21:10 it
-  // is the evening's, not another copy of the morning.
-  // In memory only: the disk record is written when the pass has ENDED, so a
-  // pass the process died in the middle of leaves nothing behind and is
-  // attempted again by the next run. See `saveCheckinSlots`.
-  // A full pass consumes its slot even when WorkBuddy is off. A source-only
-  // click must leave the other sources' scheduled work due.
+  // Reserve a full pass in memory now. Persist it on completion, including failures.
   const spendsSlot = only === "" && Object.values(enabled).some(Boolean);
   if (spendsSlot) autoCheckinSlots.add(slot);
-  scheduleRefresh(manual ? "manual-checkin" : "auto-checkin");
+  const reason = manual ? "manual-checkin" : "auto-checkin";
+  scheduleRefresh(reason);
+  const run = (source, claim) => {
+    const counts = { claimed: 0, skipped: 0, failed: 0 };
+    return want(source) ? isolatedCheckinWorker(claim(), counts, source) : counts;
+  };
   try {
-    // Concurrent where the sources are independent, which is what the host
-    // command has always done: Trae alone paces its accounts five seconds apart,
-    // so a serial pass over several sign-ins takes minutes.
-    // Growth and travel stay out of that group: both talk to the same domestic
-    // accounts as the daily check-in, so running them together stacks requests
-    // on one account. A task can also be scored off the check-in, so growth
-    // follows it, after a pause so the two bursts are not back to back.
-    const [pool, trae] = await Promise.all([
-      want("workbuddy") ? isolatedCheckinWorker(claimAllCheckins(), { claimed: 0, skipped: 0, failed: 0 }, "workbuddy") : Promise.resolve({ claimed: 0, skipped: 0, failed: 0 }),
-      want("trae") ? isolatedCheckinWorker(traeCheckinAll(), { claimed: 0, skipped: 0, failed: 0 }, "trae") : Promise.resolve({ claimed: 0, skipped: 0, failed: 0 }),
+    const [pool, trae, doubao] = await Promise.all([
+      run("workbuddy", claimAllCheckins),
+      run("trae", traeCheckinAll),
+      run("doubao", doubaoCheckinAll),
     ]);
-    // Travel shares the domestic accounts with the check-in that just ran, so
-    // it takes the serial half with growth rather than a second slot in the
-    // fan-out: two unpaced request clusters on one account at the same moment
-    // is what the upstream reads as a burst.
+    // Travel and growth share the domestic accounts and must run in sequence.
     if (!stillLoaded(generation)) return started;
     const travel = withGrowth
       ? await isolatedCheckinWorker(travelAllAccounts(), { departed: 0, claimed: 0, credit: 0 }, "travel")
       : undefined;
-    // Published before the growth pause. "Run now" only waits 18s, and the panel
-    // was painting this stub — claimed still 0, no source rows — as a finished pass.
     if (!stillLoaded(generation)) return started;
     Object.assign(started, {
       claimed: pool.claimed,
       skipped: pool.skipped,
       failed: pool.failed,
-      // The worker that threw carries the upstream's own words; the panel shows
-      // them beside the failure count.
       ...pool.reason === undefined ? {} : { reason: pool.reason },
       travel,
-      // A source-only pass did not run the other strips. Omitting their rows
-      // keeps the panel's "last run" from reporting a zero it never attempted;
-      // the total already reads each row that is present.
       ...(want("trae") ? { trae } : {}),
+      ...(want("doubao") ? { doubao } : {}),
     });
     if (withGrowth) await checkinPause(GROWTH_AFTER_CHECKIN_MS);
     if (!stillLoaded(generation)) return started;
     if (withGrowth) {
-      started.growth = await claimAllGrowth();
+      started.growth = await claimAllGrowth({ domesticOnly: !manual });
       started.growth.credit += travel.credit;
     }
     log("info", (manual ? "manual" : "automatic") + " check-in accounts collected: " + pool.claimed + " for " + slot);
-    // The slot is spent once the pass has ENDED, not when it started: a pass
-    // the process died in the middle of leaves no record behind and is
-    // attempted again by the next run. See `saveCheckinSlots`. A pass that no
-    // longer belongs to this activation writes nothing either, for the same
-    // reason: its slots belong to a load that has already reset the book.
-    if (spendsSlot && stillLoaded(generation)) saveCheckinSlots();
   } catch (error) {
     started.error = safeMessage(error);
     log("warn", (manual ? "manual" : "automatic") + " check-in failed for " + slot + ": " + started.error);
-    // A failed pass has spent its slot as well - the upstream is down or the
-    // account is rate-limited, and retrying all day only adds noise - so the
-    // record is written on this path too.
-    if (spendsSlot && stillLoaded(generation)) saveCheckinSlots();
   } finally {
-    // On every path, including a pass that threw: without this the guard stays
-    // set and no further pass can start for the rest of the process. The pass
-    // that owns the flag clears it, and only that one: a reload while this pass
-    // runs hands the flag to whatever the new activation starts, and clearing
-    // it here would un-guard that pass. A pass that outlived its activation
-    // still clears it when nothing newer has taken over - leaving it set
-    // answered every later "run now" with "a pass is already running" until the
-    // plugin was reloaded.
     if (token === checkinPassToken) checkinPassRunning = false;
     delete started.pending;
   }
   if (stillLoaded(generation)) {
-    autoCheckinLast = started;
-    scheduleRefresh(manual ? "manual-checkin" : "auto-checkin");
+    if (spendsSlot) saveCheckinSlots();
+    scheduleRefresh(reason);
   }
   return started;
 }
@@ -6165,34 +7240,12 @@ const DOCUMENT_BUDGET_MS = 4000;
 // Answer before the host panel timeout; the existing poll follows the remaining work.
 const GROWTH_BUDGET_MS = CHECKIN_BUDGET_MS;
 
-/**
- * Light one account's growth streak, then redeem every tier it opened.
- *
- * The streak counter only advances on a chat the upstream scores against the
- * account, and a synthetic `chat_request_send` report is enough to move it: the
- * report is what the desktop client itself sends when a conversation is opened,
- * so the growth centre counts the day without a billable turn. Without this
- * report the counter sits where the user last left it, the 7d/14d/28d tiers
- * never unlock, and the pass redeems nothing on a schedule that looks healthy.
- *
- * The report is sent before the read rather than after it, and the read waits
- * out STREAK_REPORT_READ_GAP_MS, because the upstream scores it
- * asynchronously. A report that fails is not fatal: the tier state is still
- * read and whatever is already unlocked is still redeemed.
- *
- * A locked tier is the normal state until enough days accumulate, and a claimed
- * one needs no action, so neither is a failure. Returns how many tiers were
- * redeemed and what they paid, so the panel can say so.
- */
+/** Repair yesterday's streak, redeem unlocked tiers and use domestic draws. */
 async function redeemAccountStreak(account) {
-  // Per-step counts. The things this pass does are separate features with
-  // separate endpoints, and one merged number could not tell the user which of
-  // them actually did something.
-  const detail = { makeup: 0, activity: 0, streak: 0, lottery: 0, failed: 0 };
+  const detail = emptyGrowthDetail();
   const result = { claimed: 0, credit: 0, energy: 0, detail };
   const signal = currentCheckinSignal();
   if (signal.aborted || !workbuddyAccountEnabled(account)) return result;
-  const conversationId = "wb2api-streak-" + Date.now();
   // Repair first: a missed yesterday breaks the run, and the run is what unlocks
   // the tiers this function is about to redeem. A card is only spent when one is
   // actually held, so a pool with none never pays for the two reads.
@@ -6210,15 +7263,6 @@ async function redeemAccountStreak(account) {
     detail.failed += 1;
     log("warn", "streak " + accountLogTag(account.label) + ": make-up: " + safeMessage(error));
   }
-  if (signal.aborted || !workbuddyAccountEnabled(account)) return result;
-  try {
-    await core.client.reportChatActivity(account.credential, conversationId);
-    detail.activity += 1;
-  } catch (error) {
-    detail.failed += 1;
-    log("warn", "streak " + accountLogTag(account.label) + ": activity report failed: " + safeMessage(error));
-  }
-  await checkinPause(STREAK_REPORT_READ_GAP_MS);
   if (signal.aborted || !workbuddyAccountEnabled(account)) return result;
   let status;
   try {
@@ -6266,16 +7310,10 @@ async function redeemAccountStreak(account) {
   return result;
 }
 
-/**
- * Collect the streak bonus of every account.
- *
- * Idempotent, so a pass that finds nothing to collect costs the reads and no
- * mutation, and running it on the daily schedule cannot double-pay. One account
- * failing never stops the rest.
- */
-async function claimAllGrowth() {
+/** Scheduled passes cover domestic accounts. Manual runs include both regions. */
+async function claimAllGrowth({ domesticOnly = false } = {}) {
   const generation = loadGeneration;
-  const counts = { streak: 0, credit: 0, failed: 0, detail: emptyGrowthDetail() };
+  const counts = { streak: 0, credit: 0, failed: 0, detail: { accounts: 0, ...emptyGrowthDetail() } };
   // Counted, not flagged: the accounts this pass skips (disabled, the other
   // region) must not decide whether the second account waits. A `first` flag
   // turned the skip into a burst the moment the first account was off.
@@ -6284,13 +7322,11 @@ async function claimAllGrowth() {
     // The plugin is going away: the accounts left in the list are not worth an
     // upstream call each, because nothing will read the result.
     if (currentCheckinSignal().aborted) break;
+    if (domesticOnly && regionOf(account.credential.domain) !== "cn") continue;
     if (!workbuddyAccountEnabled(account)) continue;
     // A sign-in the upstream refused answers every step below with the same
     // 401, and the hold that says so is only released by a new sign-in.
     if (signInRefused(account)) continue;
-    // Both regions: the growth centre exists on the international host too, and
-    // its streak only advances on a reported activity, so leaving those accounts
-    // out kept their tiers locked for good.
     if (seen > 0) await checkinPause(GROWTH_ACCOUNT_DELAY_MS);
     if (generation !== loadGeneration) break;
     if (!workbuddyAccountEnabled(account)) continue;
@@ -6303,7 +7339,7 @@ async function claimAllGrowth() {
       counts.streak += streak.claimed;
       counts.credit += streak.credit;
       if (streak.claimed > 0 || streak.credit > 0 || streak.detail.lottery > 0) collected = true;
-      mergeGrowthDetail(counts.detail, streak.detail);
+      for (const [step, count] of Object.entries(streak.detail)) counts.detail[step] += count;
     } catch (error) {
       counts.failed += 1;
       counts.detail.failed += 1;
@@ -6315,19 +7351,8 @@ async function claimAllGrowth() {
   return counts;
 }
 
-/** A growth breakdown with everything at zero, for a pass that found nothing. */
 function emptyGrowthDetail() {
-  return {
-    accounts: 0, makeup: 0, activity: 0,
-    streak: 0, lottery: 0, failed: 0,
-  };
-}
-
-/** Add one account's step counts into the pass total. */
-function mergeGrowthDetail(total, part) {
-  for (const key of Object.keys(total)) {
-    if (typeof part[key] === "number") total[key] += part[key];
-  }
+  return { makeup: 0, streak: 0, lottery: 0, failed: 0 };
 }
 
 /**
@@ -6446,6 +7471,7 @@ async function claimAllCheckins() {
         continue;
       }
       if (before.todayCheckedIn) {
+        probeCache.delete(account.id);
         counts.skipped += 1;
         continue;
       }
@@ -6455,6 +7481,8 @@ async function claimAllCheckins() {
       counts.claimed += 1;
     } catch (error) {
       if (isAlreadyCheckin(error)) {
+        if (generation !== loadGeneration) break;
+        probeCache.delete(account.id);
         counts.skipped += 1;
         continue;
       }
@@ -6584,7 +7612,7 @@ async function traeCheckinAll() {
     return { ...counts, failed: 1, reason };
   }
   const cnCredentials = sourceAccountsInPool("trae", "cn",
-    found.credentials.filter((entry) => traeRegionOfCredential(entry) === "cn"), traeAccountId);
+    found.credentials.filter((entry) => traeRegionOfCredential(entry) === "cn" && traeCheckinEligible(entry)), traeAccountId);
   const perAccountDevice = traePerAccountCheckinDevice();
   // One check-in per device per day, keyed on the x-device-id of the install
   // the sign-in came from. CN and SOLO are separate installs and can carry
@@ -6601,7 +7629,7 @@ async function traeCheckinAll() {
     }
     if (index > 0) await checkinPause(Math.max(1000, TRAE_ACCOUNT_DELAY_MS + Math.round((Math.random() * 2 - 1) * TRAE_ACCOUNT_JITTER_MS)));
     if (signal.aborted) break;
-    const result = await traeClaimFor(credential, desktopCandidates);
+    const result = await traeClaimFor(credential, desktopCandidates, perAccountDevice);
     if (signal.aborted) break;
     counts[result.outcome] += 1;
     if (result.outcome === "failed" && counts.reason === undefined && result.reason) counts.reason = safeMessage(result.reason);
@@ -6615,6 +7643,63 @@ async function traeCheckinAll() {
 }
 
 /**
+ * Collect the daily reward of every Doubao Work account.
+ *
+ * The single-account path owns the whole state machine (already done, pending
+ * review, retry and the saved result), so this only runs it per account and
+ * counts what the saved record says afterwards. One account at a time: each
+ * walks a browser page for 10-20 s, and two at once would share one profile.
+ */
+async function doubaoCheckinAll() {
+  const generation = loadGeneration;
+  const counts = { claimed: 0, skipped: 0, failed: 0 };
+  for (const listed of doubaoWorkAccountState?.accounts || []) {
+    if (currentCheckinSignal().aborted) break;
+    if (generation !== loadGeneration) break;
+    // The source can be switched off, or a row checked in from its own card,
+    // while the previous account runs; either replaces the whole state object.
+    if (!doubaoCheckinAvailable()) break;
+    const account = doubaoWorkAccountState.accounts.find((row) => row.id === listed.id);
+    if (!account) continue;
+    // A single-account click owns this row's running task; leave it alone.
+    if (doubaoWorkCheckins.has(account.id)) {
+      counts.skipped += 1;
+      continue;
+    }
+    // Read the day per account: a pass that starts before midnight can reach
+    // this account after it, and the saved row carries the day it ran for.
+    const day = zonedDay();
+    const before = account.checkin?.day === day ? account.checkin : undefined;
+    const doneBefore = before?.todayCheckedIn === true;
+    try {
+      await performDoubaoWorkCheckin(account, false);
+    } catch (error) {
+      counts.failed += 1;
+      if (counts.reason === undefined) counts.reason = safeMessage(error);
+      log("warn", "check-in failed for " + accountLogTag(account.label) + ": " + safeMessage(error));
+      continue;
+    }
+    if (generation !== loadGeneration) break;
+    // `saveDoubaoAccountUpdate` replaces the state row, so the outcome is read
+    // back from the fresh row rather than from the object handed in.
+    const current = doubaoWorkAccountState?.accounts.find((row) => row.id === account.id);
+    const saved = current?.checkin?.day === day ? current.checkin : undefined;
+    if (saved?.status === "error") {
+      counts.failed += 1;
+      const reason = saved.message || "Doubao Work check-in failed";
+      if (counts.reason === undefined) counts.reason = reason;
+      log("warn", "check-in failed for " + accountLogTag(account.label) + ": " + reason);
+      continue;
+    }
+    // Only a fresh claim counts as collected: "already" means the day was
+    // collected before this pass, and "unavailable"/"pending" collected nothing.
+    if (saved?.status === "success" && !doneBefore) counts.claimed += 1;
+    else counts.skipped += 1;
+  }
+  return counts;
+}
+
+/**
  * One Trae account's daily credits: `{outcome, reason?}`.
  *
  * The status read comes first, so an account that already checked in costs one
@@ -6622,7 +7707,7 @@ async function traeCheckinAll() {
  * app refreshes it while it runs); international accounts have no check-in and
  * are filtered out by the caller.
  */
-async function traeClaimFor(credential, desktopCandidates) {
+async function traeClaimFor(credential, desktopCandidates, perAccountDevice) {
   const generation = loadGeneration;
   const accountId = traeAccountId(credential);
   const active = () => generation === loadGeneration && regionEnabled("trae", "cn")
@@ -6645,7 +7730,7 @@ async function traeClaimFor(credential, desktopCandidates) {
     },
   });
   try {
-    const deviceId = traePerAccountCheckinDevice()
+    const deviceId = perAccountDevice
       ? traeCheckinDeviceIdOf(await identity(), accountId) : undefined;
     const status = await client.fetchCheckinStatus(undefined, deviceId);
     if (!active()) return { outcome: "skipped" };
@@ -6672,7 +7757,7 @@ async function traeClaimFor(credential, desktopCandidates) {
       log("info", "[trae:cn] check-in already used by this device for " + accountLogTag(label) + ": " + safeMessage(claim.message ?? ""));
       return { outcome: "skipped", deviceCheckedIn: true };
     }
-    let reason = "code " + claim.code + (claim.message === undefined ? "" : " " + safeMessage(claim.message));
+    let reason = traeCheckinReason(claim);
     if (claim.code === 9074 && (await identity()).deviceIdIsFallback) reason += " - open the Trae desktop app and sign in again to refresh the device ID";
     log("warn", "[trae:cn] check-in refused for " + accountLogTag(label) + ": " + reason);
     return { outcome: "failed", reason };
@@ -6685,20 +7770,22 @@ async function traeClaimFor(credential, desktopCandidates) {
 }
 
 /** Record a single claim in the cached source row the panel reads back. */
-function markTraeCheckinRow(id, region, outcome) {
+function markTraeCheckinRow(id, region, outcome, perAccountDevice = traePerAccountCheckinDevice()) {
   const checkedToday = outcome?.outcome === "claimed" || outcome?.todayCheckedIn === true;
   if (!checkedToday && outcome?.deviceCheckedIn !== true) return;
   const row = traeAccountRows.find((entry) => entry.id === id && entry.region === region);
   if (row === undefined) return;
-  const sharedDeviceUsed = !traePerAccountCheckinDevice()
+  const sharedDeviceUsed = !perAccountDevice
     && (outcome?.outcome === "claimed" || outcome?.deviceCheckedIn === true);
   const affected = sharedDeviceUsed && row.edition
-    ? traeAccountRows.filter((entry) => entry.edition === row.edition)
+    ? traeAccountRows.filter((entry) => entry === row || (entry.checkin && entry.region === region && entry.edition === row.edition))
     : [row];
   for (const entry of affected) {
     sourceRowReads.delete(entry);
+    delete entry.checkinError;
     entry.checkin = {
       ...entry.checkin ?? { active: true, todayCheckedIn: false },
+      day: zonedDay(),
       ...entry === row && checkedToday ? { active: true, todayCheckedIn: true } : {},
       ...outcome.deviceCheckedIn === true || sharedDeviceUsed ? { deviceCheckedIn: true } : {},
     };
@@ -6706,16 +7793,16 @@ function markTraeCheckinRow(id, region, outcome) {
 }
 
 /** The one Trae account a panel row names, or a refusal that says why. */
-async function traeClaimOne(id, region) {
+async function traeClaimOne(id, region, perAccountDevice) {
   if (region !== "cn") throw panelError("Trae check-in is CN-only", "INVALID");
   const generation = loadGeneration;
   const found = await discoverSourceCredentials("trae", [region]);
   if (!stillLoaded(generation)) throw panelError("the plugin stopped during check-in", "STOPPED");
-  const credential = found.credentials.find((entry) => traeAccountId(entry) === id);
+  const credential = found.credentials.find((entry) => traeAccountId(entry) === id && traeCheckinEligible(entry));
   if (credential === undefined) throw panelError("unknown Trae account", "NOT_FOUND");
   if (!sourceAccountEnabled("trae", region, id)) throw panelError("this account is disabled", "INACTIVE");
   const desktopCandidates = traeStorageCandidates().filter((entry) => entry.source === "desktop");
-  const result = await traeClaimFor(credential, desktopCandidates);
+  const result = await traeClaimFor(credential, desktopCandidates, perAccountDevice);
   if (result.outcome === "failed") throw panelError(result.reason ?? "Trae refused the check-in", "UPSTREAM");
   return result;
 }
@@ -6730,7 +7817,7 @@ async function traeClaimOne(id, region) {
 async function autoCheckinTick(now) {
   if (!autoCheckinEnabled()) return undefined;
   const when = now === undefined ? new Date() : now;
-  if (!activeRegions().includes("cn") && !activeTraeRegions().includes("cn")) return undefined;
+  if (!activeRegions().includes("cn") && !activeTraeRegions().includes("cn") && !doubaoCheckinAvailable()) return undefined;
   const slot = dueCheckinSlot(when, checkinHours(), autoCheckinSlots);
   if (slot === undefined) return undefined;
   // A pass the user started by hand is already running. The slot stays unclaimed
@@ -6791,8 +7878,7 @@ async function keepAliveTokens() {
   for (const account of core.pool.list()) {
     // The service is going away: nothing will read the tokens this refreshes.
     if (!stillLoaded(generation)) break;
-    if (core.pool.isDisabled(account.id)) continue;
-    if (!regionEnabled("workbuddy", regionOf(account.credential.domain))) continue;
+    if (!workbuddyAccountEnabled(account)) continue;
     // A sign-in the upstream refused cannot be refreshed: the hold says so, and
     // spending the sweep's one call per account on it would report a failure for
     // a condition the panel already explains.
@@ -6888,48 +7974,51 @@ async function publishDeclarationEarly() {
     if (!stillLoaded(generation)) return;
     await settleWithin(reconcileQoderGateways(), left());
     if (!stillLoaded(generation)) return;
+    await stopDoubaoWorkGateway();
+    if (!stillLoaded(generation)) return;
     const cleared = syncDeclaration();
     if (cleared.ok !== true) log("warn", "declaration not cleared: " + String(cleared.error));
     if (settings === unreadSettings) scheduleRefresh("first-settings");
     return;
   }
-  applySettingsToCore();
-  reconcileRuntimes();
-  // The other two sources must join the same run's publish: without this their
-  // gateways are only reconciled by a background refresh, so a fresh load
-  // would declare the WorkBuddy pair alone and the host - which reads the
-  // manifest before the process starts - would never see the other four rows.
-  // Bounded like the roster read below: a step that outruns the budget keeps
-  // running behind the answer, and the refresh after `service.start` publishes
-  // whatever it finished.
-  const bootstrapDeadline = Date.now() + LOAD_BOOTSTRAP_BUDGET_MS;
-  const bootstrapLeft = () => Math.max(0, bootstrapDeadline - Date.now());
-  await settleWithin(reconcileTraeGateways(), bootstrapLeft());
-  if (!stillLoaded(generation)) return;
-  await settleWithin(reconcileQoderGateways(), bootstrapLeft());
-  if (!stillLoaded(generation)) return;
-  if (activeRegions().length > 0) await settleWithin(core.pool.scan(), bootstrapLeft());
-  if (!stillLoaded(generation)) return;
-  await settleWithin(startRuntimes(), bootstrapLeft());
-  if (!stillLoaded(generation)) return;
-  // Bounded like every other read: the host gives `onLoad` seconds, and a roster
-  // that does not answer inside them still leaves a declaration to publish -
-  // the fallback roster plus the saved selection - while the read it cut short
-  // finishes behind the answer and the refresh after `service.start` repeats it.
-  await settleWithin(Promise.all(Array.from(runtimes.values()).map(async (runtime) => {
-    try {
-      await refreshRuntime(runtime, "load", true);
-    } catch (error) {
-      runtime.lastError = safeMessage(error);
-      log("warn", runtime.region + " failed to start during load: " + runtime.lastError);
-    }
-  })), LOAD_ROSTER_BUDGET_MS);
+  await startGateways(generation, "load");
   if (!stillLoaded(generation)) return;
   const written = syncDeclaration();
   if (written.ok !== true) log("warn", "declaration not written: " + String(written.error));
   // The count, not the path: the panel footer is the place that says where the
   // plugin lives, and a log line that read "undefined" looked like a broken path.
   else if (written.changed === true) log("info", "declaration updated at load time; providers: " + written.providerCount);
+}
+
+// Opening gateways shares a deadline. The roster has its own budget so a
+// slow directory still leaves time to publish the models already available.
+async function startGateways(generation, reason) {
+  const loading = reason === "load";
+  applySettingsToCore();
+  if (!loading) startAccountWatch();
+
+  const deadline = Date.now() + (loading ? LOAD_BOOTSTRAP_BUDGET_MS : SERVICE_BOOTSTRAP_BUDGET_MS);
+  const settle = (work) => settleWithin(work, Math.max(0, deadline - Date.now()));
+  await settle(reconcileTraeGateways());
+  if (!stillLoaded(generation)) return;
+  await settle(reconcileQoderGateways());
+  if (!stillLoaded(generation)) return;
+  await settle(reconcileDoubaoWorkGateway());
+  if (!stillLoaded(generation)) return;
+  if (activeRegions().length > 0) await settle(core.pool.scan());
+  if (!stillLoaded(generation)) return;
+  await settle(startRuntimes());
+  if (!stillLoaded(generation)) return;
+
+  await settleWithin(Promise.all(Array.from(runtimes.values(), async (runtime) => {
+    try {
+      await refreshRuntime(runtime, reason, loading || !catalogFresh(runtime));
+    } catch (error) {
+      if (!stillLoaded(generation) || runtime.stopped) return;
+      runtime.lastError = safeMessage(error);
+      log("warn", runtime.region + " failed to start" + (loading ? " during load" : "") + ": " + runtime.lastError);
+    }
+  })), loading ? LOAD_ROSTER_BUDGET_MS : SERVICE_ROSTER_BUDGET_MS);
 }
 
 async function onServiceStart() {
@@ -6962,6 +8051,8 @@ async function onServiceStart() {
     if (!stillLoaded(generation)) return;
     await settleWithin(reconcileQoderGateways(), left());
     if (!stillLoaded(generation)) return;
+    await stopDoubaoWorkGateway();
+    if (!stillLoaded(generation)) return;
     syncDeclaration();
     if (settings === unreadSettings) {
       scheduleRefresh("first-settings");
@@ -6970,39 +8061,7 @@ async function onServiceStart() {
     log("info", "plugin disabled in settings; the provider host stays down");
     return;
   }
-  applySettingsToCore();
-  reconcileRuntimes();
-  // A switch in the client is not a request, so nothing else would re-read the
-  // sign-ins before the next one overwrites it.
-  startAccountWatch();
-  // Bounded like the load path above: the host allows this hook 5 s, and the
-  // reconcilers must not be the part of it that runs unbounded.
-  const bootstrapDeadline = Date.now() + SERVICE_BOOTSTRAP_BUDGET_MS;
-  const bootstrapLeft = () => Math.max(0, bootstrapDeadline - Date.now());
-  await settleWithin(reconcileTraeGateways(), bootstrapLeft());
-  if (!stillLoaded(generation)) return;
-  await settleWithin(reconcileQoderGateways(), bootstrapLeft());
-  if (!stillLoaded(generation)) return;
-  // The scan the first chat request would otherwise pay for: the at-rest key
-  // fetch behind a sealed sign-in takes tens of seconds, and `acquire` scans an
-  // empty pool on the request path. Starting it here - bounded, so the hook
-  // still answers inside its budget - has the accounts warm before a request.
-  if (activeRegions().length > 0) await settleWithin(core.pool.scan(), bootstrapLeft());
-  if (!stillLoaded(generation)) return;
-  await settleWithin(startRuntimes(), bootstrapLeft());
-  if (!stillLoaded(generation)) return;
-  // Concurrent and bounded: the host allows this hook 5 s, and it is the path
-  // that finishes what `onLoad` left behind. A gateway whose read is cut short
-  // is marked stale by `connect` itself, so the refresh below repeats it.
-  await settleWithin(Promise.all(Array.from(runtimes.values()).map(async (runtime) => {
-    try {
-      // Skip the fetch when onLoad already seeded a fresh roster.
-      await refreshRuntime(runtime, "service", !catalogFresh(runtime));
-    } catch (error) {
-      runtime.lastError = safeMessage(error);
-      log("warn", runtime.region + " failed to start: " + runtime.lastError);
-    }
-  })), SERVICE_ROSTER_BUDGET_MS);
+  await startGateways(generation, "service");
   if (!stillLoaded(generation)) return;
   syncDeclaration();
   // Warm the auxiliary per-account caches now, so the first panel open can
@@ -7015,6 +8074,7 @@ async function onServiceStop() {
   resetDiscoveryCaches();
   core.pool?.clear();
   probeCache.clear();
+  dropGrowthRead();
   deviceLogins.clear();
   qoderLogins.clear();
   // Retires every pass this activation still has in flight: each one checks the
@@ -7045,10 +8105,11 @@ async function onServiceStop() {
   // A bind still in flight belongs to this activation; its owner releases it
   // through the post-await check in `startRuntimes` or the refresh pass.
   retireStartingGateways();
-  for (const [source, gateways] of [["trae", traeGateways], ["qoder", qoderGateways]]) {
-    for (const [region, entry] of gateways) closing.push(trackSourceStop(source, region, entry.gateway));
+  for (const gateways of [traeGateways, qoderGateways]) {
+    for (const entry of gateways.values()) closing.push(retireSourceRuntime(entry));
     gateways.clear();
   }
+  closing.push(stopDoubaoWorkGateway());
   // The failures belong to the activation that produced them: a source reloaded
   // into a working state must not keep reading as failed, and a region whose
   // close above was deliberate is not a drift.
@@ -7071,7 +8132,7 @@ async function registerPanelCommand() {
       id: OPEN_PANEL_COMMAND,
       title: "WTQ Pool: Open panel",
       category: "WTQ Pool",
-      keywords: ["wtq", "workbuddy", "trae", "qoder", "账号池", "积分", "签到", "面板"],
+      keywords: ["wtq", "workbuddy", "trae", "qoder", "doubao", "豆包", "账号池", "积分", "签到", "面板"],
       run: async () => {
         if (!pi.ui || typeof pi.ui.openPanel !== "function") throw new Error("this host has no plugin panel");
         await pi.ui.openPanel({ title: "WTQ Pool" });
@@ -7095,9 +8156,6 @@ async function onLoad() {
   externalModels = { texts: new Set(), ids: new Set(), providerIds: new Set(), at: 0, known: false, available: true };
   externalModelsInFlight = null;
   manifestCache = undefined;
-  traeLabelOverrides = new Map();
-  traeAccountRows = [];
-  qoderAccountRows = [];
   // Per-load state, cleared here as well as on unload: a reload can replace
   // this activation without its unload finishing, and a new activation must
   // not inherit holds keyed to sign-ins it never read.
@@ -7113,6 +8171,7 @@ async function onLoad() {
   // until the next warm-up. The WorkBuddy runtimes are retired further below,
   // once this load has a core they can be rebuilt against.
   checkinAbort.abort();
+  cancelDoubaoWorkCheckins();
   abortWarmups();
   stopAutoCheckin();
   stopAccountWatch();
@@ -7242,24 +8301,13 @@ async function onUnload() {
   stopAutoCheckin();
   stopAccountWatch();
   abortWarmups();
-  // Publish the current declaration one last time. The host reads the manifest
-  // when it next loads the plugin, so writing here means a selection changed in
-  // the host's settings UI reaches the picker on the very next enable instead
-  // of needing a second round.
   try {
     syncDeclaration();
   } catch (error) {
     log("warn", "could not publish the declaration during unload: " + safeMessage(error));
   }
   const stopped = onServiceStop();
-  probeCache.clear();
-  // The module-level state a load builds is per-load state: a hold, an expiry
-  // note or a rotation cursor left behind outlives the sign-ins it was keyed
-  // by, and the next load inherits accounts that are not there any more.
   resetSourceActivationState();
-  dropGrowthRead();
-  gatewayStartFailures.clear();
-  sourceStartFailures.clear();
   unsubscribeFromHostSettings();
   // Everything above is synchronous on purpose: a reload can begin before this
   // teardown returns, and state detached after an await would belong to the new
@@ -7285,19 +8333,38 @@ function composerModels() {
   // while the app runs is not selectable until the next load, but a selected
   // model from the previous generation still has to resolve.
   const host = hostManifestProviders();
+  const live = manifestProviders();
+  // The credits poll waits for a context window from the live catalog or the host.
+  const liveWindows = new Map();
+  for (const provider of live) {
+    const providerId = String(provider?.id || "");
+    if (providerId === "") continue;
+    for (const model of Array.isArray(provider.models) ? provider.models : []) {
+      const modelId = String(model?.id || "").trim();
+      const contextWindow = positiveInteger(model?.contextWindow, 0);
+      if (modelId !== "" && contextWindow > 0) liveWindows.set(providerId + "\u0000" + modelId, contextWindow);
+    }
+  }
   const hostIds = new Set(host.map((provider) => provider.id));
-  const declared = [...host, ...manifestProviders().filter((provider) => !hostIds.has(provider.id))];
+  const declared = [...host, ...live.filter((provider) => !hostIds.has(provider.id))];
+  let doubaoWindows;
   for (const provider of declared) {
     const route = routeOfProviderId(provider.id);
     if (route === undefined) continue;
     for (const model of provider.models || []) {
       const id = String(model.id || "").trim();
       if (id === "") continue;
+      const doubaoWindow = route.source === "doubao-work"
+        ? (doubaoWindows ??= doubaoWorkModelContextWindows()).get(id) : undefined;
+      const contextWindow = doubaoWindow
+        ?? liveWindows.get(provider.id + "\u0000" + id)
+        ?? positiveInteger(model.contextWindow, 0);
       rows.push({
         source: route.source,
         region: route.region,
         id,
         label: typeof model.name === "string" ? model.name.trim() : "",
+        ...contextWindow > 0 ? { contextWindow } : {},
       });
     }
   }
@@ -7336,7 +8403,8 @@ function routeOfProviderId(providerId) {
   };
   return find(PROVIDER_ID_BY_REGION, "workbuddy", REGIONS)
     ?? find(TRAE_PROVIDER_ID_BY_REGION, "trae", TRAE_REGIONS)
-    ?? find(QODER_PROVIDER_ID_BY_REGION, "qoder", QODER_REGIONS);
+    ?? find(QODER_PROVIDER_ID_BY_REGION, "qoder", QODER_REGIONS)
+    ?? (id === DOUBAO_WORK_PROVIDER_ID ? { source: "doubao-work", region: "work" } : undefined);
 }
 
 /** The text the host prints on the chip for one published model. */
@@ -7406,8 +8474,15 @@ function matchComposerModel(chip) {
   // plugin's route, even when it happens to match one of its labels or ids;
   // answering it would show an account balance against someone else's model.
   if (externalModels.texts.has(wanted) || externalModels.ids.has(wanted)) return undefined;
-  const matches = composerModels().filter((model) =>
+  const models = composerModels();
+  const matches = models.filter((model) =>
     composerChipText(model) === wanted || model.id.toLowerCase() === wanted);
+  // The desktop can keep an older task alias until its next provider sync.
+  if (!matches.length && wanted.startsWith("工作任务·")) {
+    const old = models.filter(model => model.source === DOUBAO_WORK_SOURCE && !model.id.endsWith(":chat")
+      && "工作任务·" + composerChipText(model) === wanted);
+    return old.length === 1 ? old[0] : undefined;
+  }
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -7443,6 +8518,7 @@ function composerPackages(packages) {
 function workbuddyComposerAccounts(region, modelId) {
   const now = Date.now();
   const list = core.pool.list(region);
+  const preferred = core.pool.resolvedPreferredId(region);
   const available = core.pool.available(now, modelId, region);
   const next = core.pool.preview(available, region);
   return list.map((account) => {
@@ -7451,8 +8527,8 @@ function workbuddyComposerAccounts(region, modelId) {
       id: account.id,
       label: account.label,
       active: next !== undefined && next.id === account.id,
+      preferred: preferred === account.id,
       ...typeof cached?.total === "number" ? { total: cached.total } : {},
-      ...Array.isArray(cached?.packages) && cached.packages.length > 0 ? { packages: composerPackages(cached.packages) } : {},
     };
   });
 }
@@ -7469,13 +8545,15 @@ function sourceComposerAccounts(source, region) {
   const active = orderSourceCredentials(source, region, credentials, (row) => row.id, "peek")
     .find((row) => !sourceCredentialExpired(row, now));
   return rows.map((row) => {
-    const credits = row.usage?.credits;
+    const credits = sourceUsageAt(source, row.usage, now)?.credits;
     return {
       id: row.id,
       label: row.label,
       active: active !== undefined && active.id === row.id,
+        preferred: preferredSourceAccount(source, region) === row.id,
       ...typeof credits?.total === "number" ? { total: credits.total } : {},
-      ...Array.isArray(credits?.packages) && credits.packages.length > 0 ? { packages: composerPackages(credits.packages) } : {},
+      ...source === "qoder" && Array.isArray(credits?.packages) && credits.packages.length > 0
+        ? { packages: composerPackages(credits.packages) } : {},
       ...row.usage?.plan?.name ? { plan: row.usage.plan.name } : {},
     };
   });
@@ -7499,31 +8577,55 @@ function sourceComposerAccounts(source, region) {
  * plugin's model: `show: false` alone is indistinguishable from a balance that
  * is still coming.
  */
-function composerPoints(args) {
-  if (!composerPointsEnabled()) return { show: false, ours: false, enabled: false };
+function doubaoComposerAccounts(modelId) {
+  const state = doubaoWorkAccountState;
+  if (!state) return [];
+  const nextSession = state.automatic ? doubaoWorkChatAccounts(modelId, undefined, false)?.[0]?.session : selectedDoubaoWorkAccount(state)?.session;
+  const labels = doubaoWorkAccountLabels(state.accounts);
+  return state.accounts.map((account, index) => ({
+    id: account.id, label: labels[index], active: account.session === nextSession,
+    preferred: state.automatic !== true && account.session === nextSession,
+    // Picking this account applies its own publication cap even when the pool is automatic.
+    needsModel: !enabledSourceModels(doubaoWorkAccountModels(undefined, account)).some(model => model.id === modelId),
+    total: account.quota?.total,
+  }));
+}
+
+function composerPoints(args, { scheduleProbes = true } = {}) {
   // Keep the collision set current without making a poll wait for it: the
   // answer below reads the cache, and the next poll sees the refreshed list.
   if (Date.now() - externalModels.at >= EXTERNAL_MODELS_TTL_MS) {
     void refreshExternalModels().catch(() => {});
   }
   const hit = matchComposerModel(args?.chip);
+  const ready = externalModelsReady();
+  const ours = hit !== undefined || !ready && composerChipTexts().has(composerChipTextOf(args?.chip));
+  const window = hit?.contextWindow;
+  const capacity = typeof window === "number" && Number.isFinite(window) && window > 0
+    ? { contextWindow: window } : {};
+  if (!composerPointsEnabled()) return { show: false, ours, enabled: false, ...capacity };
   if (hit === undefined) {
     // An unread external list is a wait, not a stop: answering `ours:false`
     // made the readout drop to its five-minute poll before the list arrived.
-    const ours = composerChipTexts().has(composerChipTextOf(args?.chip));
-    return { show: false, ours, enabled: true };
+    return { show: false, ours, enabled: true, ...capacity };
   }
-  if (hit.source === "workbuddy" && probesStale()) scheduleRefresh("composer");
+
+  if (scheduleProbes && hit.source === "workbuddy" && probesStale()) scheduleRefresh("composer");
   const accounts = hit.source === "workbuddy"
     ? workbuddyComposerAccounts(hit.region, hit.id)
-    : sourceComposerAccounts(hit.source, hit.region);
+    : hit.source === DOUBAO_WORK_SOURCE ? doubaoComposerAccounts(hit.id) : sourceComposerAccounts(hit.source, hit.region);
   const active = accounts.find((account) => account.active === true);
+  const automatic = hit.source === DOUBAO_WORK_SOURCE
+    ? doubaoWorkAccountState?.automatic === true
+    : !accounts.some((account) => account.preferred === true);
   return {
     show: true,
     ours: true,
     enabled: true,
     source: hit.source,
     region: hit.region,
+    automatic,
+    ...capacity,
     label: active?.label || "",
     total: typeof active?.total === "number" ? active.total : null,
     accounts,
@@ -7535,6 +8637,11 @@ async function composerPrefer(args) {
   const region = args?.region;
   const hit = matchComposerModel(args?.chip);
   if (hit === undefined || hit.source !== source || hit.region !== region) return { show: false };
+  if (source === DOUBAO_WORK_SOURCE) {
+    if (typeof args.accountId !== "string") return { show: false };
+    await selectDoubaoWorkAccount(args.accountId, hit.id);
+    return { ...composerPoints(args), saved: true };
+  }
   if (source === "workbuddy") {
     const accountId = typeof args?.accountId === "string" ? args.accountId : "";
     if (!REGIONS.includes(region)) return { show: false };
@@ -7544,16 +8651,7 @@ async function composerPrefer(args) {
     if (accountId !== "" && !core.pool.list(region).some((account) => account.id === accountId)) {
       return { show: false };
     }
-    const written = await mutateSettings("preferredAccountIds", (current) => {
-      const preferredAccountIds = {};
-      for (const key of REGIONS) {
-        const held = current && typeof current === "object" && !Array.isArray(current) ? current[key] : undefined;
-        if (typeof held === "string" && held !== "") preferredAccountIds[key] = held;
-      }
-      if (accountId === "") delete preferredAccountIds[region];
-      else preferredAccountIds[region] = accountId;
-      return preferredAccountIds;
-    });
+    const written = await savePreferredAccount(region, accountId);
     if (written !== true) throw panelError("the account choice could not be saved", "SAVE_FAILED");
     core.pool.prefer(accountId || undefined, region);
     // Listed is not the same as usable. A cooling, switched-off or reserve-held
@@ -7582,12 +8680,7 @@ async function composerPrefer(args) {
   if (!(source === "trae" ? TRAE_REGIONS : QODER_REGIONS).includes(region)) return { show: false };
   const accountId = args?.accountId;
   if (typeof accountId !== "string" || !sourceAccountMayBePreferred(source, region, accountId)) return { show: false };
-  const written = await mutateSettings("preferredSourceAccounts", (current) => {
-    const next = { ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}) };
-    if (accountId === "") delete next[sourceRegionKey(source, region)];
-    else next[sourceRegionKey(source, region)] = { id: accountId };
-    return next;
-  });
+  const written = await savePreferredSourceAccount(source, region, accountId);
   if (written !== true) throw panelError("the account choice could not be saved", "SAVE_FAILED");
   // Same contract as the WorkBuddy branch: past the save the choice is in
   // force, so it is reported as stored. Compare it with the account the
@@ -7628,27 +8721,50 @@ async function composerRefresh(args) {
   if (hit !== undefined) {
     await settleWithin(composerRefreshWork(hit), COMPOSER_REFRESH_BUDGET_MS);
   }
-  return composerPoints(args);
+  return composerPoints(args, { scheduleProbes: false });
+}
+
+function probeComposerRegion(region) {
+  const accounts = core.pool.list(region).filter(account => !core.pool.isDisabled(account));
+  return Promise.all(accounts.map(account =>
+    accountProbe(account, true, false, { force: true })));
 }
 
 async function composerRefreshWork(hit) {
+  if (hit.source === DOUBAO_WORK_SOURCE) {
+    const results = await Promise.allSettled(doubaoComposerAccounts(hit.id).map(({ id }) =>
+      handlePanelInvoke("xd.doubaoWorkRefreshQuota", { accountId: id })));
+    if (results.length && results.every(result => result.status === "rejected")) {
+      throw panelError(safeMessage(results[0].reason), "UPSTREAM");
+    }
+    return;
+  }
   if (hit.source === "workbuddy") {
-    for (const account of core.pool.list(hit.region)) probeCache.delete(account.id);
-    await statusDocument({ allowNetwork: true, budgetMs: COMPOSER_REFRESH_BUDGET_MS });
+    const results = (await probeComposerRegion(hit.region))
+      .filter(probe => probe?.credits !== undefined || probe?.creditsError !== undefined);
+    if (results.length && results.every(result => result.creditsError !== undefined)) {
+      throw panelError(results[0].creditsError, "UPSTREAM");
+    }
     return;
   }
   const rows = hit.source === "trae" ? traeAccountRows : qoderAccountRows;
   const generation = loadGeneration;
   if (!stillLoaded(generation) || !rows.some((row) => row.region === hit.region)) return;
   const found = await discoverSourceCredentials(hit.source, [hit.region]);
+  const byId = new Map();
+  for (const credential of found.credentials) {
+    const id = sourceSignInId(credential);
+    if (!byId.has(id)) byId.set(id, credential);
+  }
   await Promise.all(rows.filter((row) => row.region === hit.region).map(async (row) => {
-    const current = () => stillLoaded(generation) && (hit.source === "trae" ? traeAccountRows : qoderAccountRows).includes(row);
+    const current = () => {
+      const latest = hit.source === "trae" ? traeAccountRows : qoderAccountRows;
+      return stillLoaded(generation) && (latest === rows || latest.includes(row));
+    };
     if (!current()) return;
-    const credential = found.credentials.find((item) => {
-      const id = hit.source === "trae" ? traeAccountId(item) : qoderAccountId(item);
-      return id === row.id;
-    });
+    const credential = byId.get(row.id);
     if (credential === undefined) return;
+    if (!sourceAccountProbeable(hit.source, row.region, row.id, credential, Date.now())) return;
     await refreshSourceRow(hit.source, credential, row, current);
   }));
 }
